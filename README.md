@@ -71,7 +71,7 @@ cloud-posture-checker/
 Clone the repository:
 
 ```bash
-git clone <YOUR_GITHUB_REPOSITORY_URL>
+git clone https://github.com/On-Ree/CloudGuard.git
 cd cloud-posture-checker
 ```
 
