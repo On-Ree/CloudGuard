@@ -1,0 +1,42 @@
+
+[
+  {
+    "id": "bucket-001",
+    "provider": "aws",
+    "resource_type": "storage_bucket",
+    "name": "company-backups",
+    "region": "af-south-1",
+    "properties": {
+      "public_access": true,
+      "encryption": false
+    },
+    "tags": {
+      "Environment": "production"
+    }
+  },
+  {
+    "id": "database-001",
+    "provider": "aws",
+    "resource_type": "database",
+    "name": "customer-database",
+    "region": "af-south-1",
+    "properties": {
+      "public_access": true
+    },
+    "tags": {}
+  },
+  {
+    "id": "bucket-002",
+    "provider": "aws",
+    "resource_type": "storage_bucket",
+    "name": "private-storage",
+    "region": "eu-west-1",
+    "properties": {
+      "public_access": false,
+      "encryption": true
+    },
+    "tags": {
+      "Environment": "development"
+    }
+  }
+]
