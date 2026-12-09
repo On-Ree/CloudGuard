@@ -57,6 +57,69 @@ class AWSCollector(BaseCollector):
 
             raise
 
+    def _get_public_acl(self, bucket_name: str) -> bool | None:
+        """Check whether the bucket ACL grants broad access."""
+
+        try:
+            response = self.s3_client.get_bucket_acl(Bucket=bucket_name)
+
+            public_groups = {
+                "http://acs.amazonaws.com/groups/global/AllUsers",
+                "http://acs.amazonaws.com/groups/global/AuthenticatedUsers",
+            }
+
+            for grant in response.get("Grants", []):
+                grantee = grant.get("Grantee", {})
+
+                if (
+                    grantee.get("Type") == "Group"
+                    and grantee.get("URI") in public_groups
+                ):
+                    return True
+
+            return False
+
+        except ClientError as error:
+            code = self._error_code(error)
+
+            if code in ("AccessDenied", "AllAccessDisabled"):
+                return None
+
+            raise
+
+    def _get_block_public_access(self, bucket_name: str) -> dict[str, bool] | None:
+        """Retrieve the bucket-level Block Public Access settings."""
+
+        try:
+            response = self.s3_client.get_public_access_block(Bucket=bucket_name)
+
+            configuration = response.get("PublicAccessBlockConfiguration", {})
+
+            settings = (
+                "BlockPublicAcls",
+                "IgnorePublicAcls",
+                "BlockPublicPolicy",
+                "RestrictPublicBuckets",
+            )
+
+            return {setting: configuration.get(setting, False) for setting in settings}
+
+        except ClientError as error:
+            code = self._error_code(error)
+
+            if code == "NoSuchPublicAccessBlockConfiguration":
+                return {
+                    "BlockPublicAcls": False,
+                    "IgnorePublicAcls": False,
+                    "BlockPublicPolicy": False,
+                    "RestrictPublicBuckets": False,
+                }
+
+            if code in ("AccessDenied", "AllAccessDisabled"):
+                return None
+
+            raise
+
     def _get_encryption(self, bucket_name: str) -> bool | None:
         """Check whether S3 server-side encryption is enabled."""
 
@@ -123,6 +186,8 @@ class AWSCollector(BaseCollector):
                 region=self._get_bucket_region(bucket_name),
                 properties={
                     "public_access": self._get_public_access(bucket_name),
+                    "public_acl": self._get_public_acl(bucket_name),
+                    "block_public_access": self._get_block_public_access(bucket_name),
                     "encryption": self._get_encryption(bucket_name),
                 },
                 tags=self._get_bucket_tags(bucket_name),
