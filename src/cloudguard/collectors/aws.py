@@ -7,6 +7,13 @@ from cloudguard.models import CloudResource
 class AWSCollector(BaseCollector):
     """Collect S3 bucket configurations from AWS."""
 
+    PUBLIC_GROUPS = {
+        "http://acs.amazonaws.com/groups/global/AllUsers": "AllUsers",
+        "http://acs.amazonaws.com/groups/global/AuthenticatedUsers": (
+            "AuthenticatedUsers"
+        ),
+    }
+
     def __init__(self, s3_client=None):
         """Initialize the collector with an optional S3 client."""
 
@@ -57,27 +64,33 @@ class AWSCollector(BaseCollector):
 
             raise
 
-    def _get_public_acl(self, bucket_name: str) -> bool | None:
-        """Check whether the bucket ACL grants broad access."""
+    def _get_public_acl_details(self, bucket_name: str) -> list[dict[str, str]] | None:
+        """Retrieve details of broad-access grants on a bucket ACL."""
 
         try:
             response = self.s3_client.get_bucket_acl(Bucket=bucket_name)
 
-            public_groups = {
-                "http://acs.amazonaws.com/groups/global/AllUsers",
-                "http://acs.amazonaws.com/groups/global/AuthenticatedUsers",
-            }
+            public_grants = []
 
             for grant in response.get("Grants", []):
                 grantee = grant.get("Grantee", {})
 
-                if (
-                    grantee.get("Type") == "Group"
-                    and grantee.get("URI") in public_groups
-                ):
-                    return True
+                if grantee.get("Type") != "Group":
+                    continue
 
-            return False
+                group_uri = grantee.get("URI")
+
+                if group_uri not in self.PUBLIC_GROUPS:
+                    continue
+
+                public_grants.append(
+                    {
+                        "grantee": self.PUBLIC_GROUPS[group_uri],
+                        "permission": grant.get("Permission", ""),
+                    }
+                )
+
+            return public_grants
 
         except ClientError as error:
             code = self._error_code(error)
@@ -86,6 +99,16 @@ class AWSCollector(BaseCollector):
                 return None
 
             raise
+
+    def _get_public_acl(self, bucket_name: str) -> bool | None:
+        """Check whether the bucket ACL grants broad access."""
+
+        details = self._get_public_acl_details(bucket_name)
+
+        if details is None:
+            return None
+
+        return bool(details)
 
     def _get_block_public_access(self, bucket_name: str) -> dict[str, bool] | None:
         """Retrieve the bucket-level Block Public Access settings."""
@@ -139,7 +162,6 @@ class AWSCollector(BaseCollector):
             code = self._error_code(error)
 
             if code == "ServerSideEncryptionConfigurationNotFoundError":
-                # S3 applies default SSE-S3 encryption to new objects.
                 return True
 
             if code in ("AccessDenied", "AllAccessDisabled"):
@@ -178,6 +200,8 @@ class AWSCollector(BaseCollector):
         for bucket in response.get("Buckets", []):
             bucket_name = bucket["Name"]
 
+            public_acl_details = self._get_public_acl_details(bucket_name)
+
             resource = CloudResource(
                 id=f"arn:aws:s3:::{bucket_name}",
                 provider="aws",
@@ -186,7 +210,10 @@ class AWSCollector(BaseCollector):
                 region=self._get_bucket_region(bucket_name),
                 properties={
                     "public_access": self._get_public_access(bucket_name),
-                    "public_acl": self._get_public_acl(bucket_name),
+                    "public_acl": (
+                        None if public_acl_details is None else bool(public_acl_details)
+                    ),
+                    "public_acl_details": public_acl_details,
                     "block_public_access": self._get_block_public_access(bucket_name),
                     "encryption": self._get_encryption(bucket_name),
                 },

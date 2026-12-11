@@ -98,6 +98,33 @@ def test_public_acl_returns_false_when_no_public_grants():
     assert result is False
 
 
+def test_public_acl_details_identifies_public_read_permission():
+    s3_client = Mock()
+
+    s3_client.get_bucket_acl.return_value = {
+        "Grants": [
+            {
+                "Grantee": {
+                    "Type": "Group",
+                    "URI": "http://acs.amazonaws.com/groups/global/AllUsers",
+                },
+                "Permission": "READ",
+            }
+        ]
+    }
+
+    collector = AWSCollector(s3_client=s3_client)
+
+    result = collector._get_public_acl_details("company-backups")
+
+    assert result == [
+        {
+            "grantee": "AllUsers",
+            "permission": "READ",
+        }
+    ]
+
+
 def test_public_acl_returns_none_when_access_is_denied():
     s3_client = Mock()
 
