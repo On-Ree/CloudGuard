@@ -38,5 +38,32 @@
     "tags": {
       "Environment": "development"
     }
+  },
+  {
+    "id": "bucket-003",
+    "provider": "aws",
+    "resource_type": "storage_bucket",
+    "name": "acl-review-bucket",
+    "region": "af-south-1",
+    "properties": {
+      "public_access": false,
+      "public_acl": true,
+      "public_acl_details": [
+        {
+          "grantee": "AllUsers",
+          "permission": "READ"
+        }
+      ],
+      "block_public_access": {
+        "BlockPublicAcls": false,
+        "IgnorePublicAcls": false,
+        "BlockPublicPolicy": false,
+        "RestrictPublicBuckets": false
+      },
+      "encryption": true
+    },
+    "tags": {
+      "Environment": "production"
+    }
   }
 ]

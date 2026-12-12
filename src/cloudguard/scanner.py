@@ -14,6 +14,7 @@ from cloudguard.rules.network import (
     check_unrestricted_inbound_access,
 )
 from cloudguard.rules.storage import (
+    check_broad_storage_acl_access,
     check_environment_tag,
     check_public_storage_access,
     check_storage_encryption,
@@ -23,6 +24,7 @@ ALL_RULES = (
     check_public_storage_access,
     check_storage_encryption,
     check_environment_tag,
+    check_broad_storage_acl_access,
     check_wildcard_iam_permissions,
     check_broad_iam_permissions,
     check_unrestricted_inbound_access,
