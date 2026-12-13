@@ -55,26 +55,37 @@ def check_public_storage_access(
 def check_storage_encryption(
     resource: CloudResource,
 ) -> Finding | None:
-    """Detect storage buckets with explicitly disabled encryption."""
+    """Detect storage resources with explicitly disabled default encryption."""
 
     if resource.resource_type != "storage_bucket":
         return None
 
     encryption = resource.properties.get("encryption")
 
-    if encryption is False:
-        return Finding(
-            rule_id="STORAGE002",
-            resource_id=resource.id,
-            title="Storage encryption disabled",
-            severity="HIGH",
-            description=(
-                f"Storage resource {resource.name} has encryption explicitly disabled."
-            ),
-            recommendation="Enable encryption at rest for the storage bucket.",
-        )
+    # Preserve compatibility with existing JSON fixtures and input files.
+    encryption_disabled = encryption is False
 
-    return None
+    # Interpret structured encryption evidence from cloud collectors.
+    if isinstance(encryption, dict):
+        new_object_default = encryption.get("new_object_default")
+
+        if isinstance(new_object_default, dict):
+            encryption_disabled = new_object_default.get("status") == "disabled"
+
+    if not encryption_disabled:
+        return None
+
+    return Finding(
+        rule_id="STORAGE002",
+        resource_id=resource.id,
+        title="Storage encryption disabled",
+        severity="HIGH",
+        description=(
+            f"Storage resource {resource.name} has its default encryption "
+            "explicitly disabled."
+        ),
+        recommendation="Enable encryption at rest for the storage bucket.",
+    )
 
 
 def check_environment_tag(

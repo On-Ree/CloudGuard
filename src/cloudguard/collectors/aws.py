@@ -15,7 +15,7 @@ class AWSCollector(BaseCollector):
     }
 
     def __init__(self, s3_client=None):
-        """Initialize the collector with an optional S3 client."""
+        """Initialize the collector with an optional mockable S3 client."""
 
         if s3_client is None:
             import boto3
@@ -143,31 +143,113 @@ class AWSCollector(BaseCollector):
 
             raise
 
-    def _get_encryption(self, bucket_name: str) -> bool | None:
-        """Check whether S3 server-side encryption is enabled."""
+    def _get_encryption(self, bucket_name: str) -> dict[str, object]:
+        """Collect default-encryption evidence for new S3 object uploads."""
+
+        existing_objects = {"status": "not_assessed"}
 
         try:
             response = self.s3_client.get_bucket_encryption(Bucket=bucket_name)
-
-            rules = response.get("ServerSideEncryptionConfiguration", {}).get(
-                "Rules", []
-            )
-
-            if rules:
-                return True
-
-            return None
 
         except ClientError as error:
             code = self._error_code(error)
 
             if code == "ServerSideEncryptionConfigurationNotFoundError":
-                return True
+                return {
+                    "new_object_default": {
+                        "status": "enabled",
+                        "configuration_status": "not_configured",
+                        "source": "aws_s3_default",
+                        "rules": [
+                            {
+                                "algorithm": "AES256",
+                                "kms_key_id": None,
+                                "bucket_key_enabled": None,
+                            }
+                        ],
+                    },
+                    "existing_objects": existing_objects,
+                }
 
             if code in ("AccessDenied", "AllAccessDisabled"):
-                return None
+                return {
+                    "new_object_default": {
+                        "status": "enabled",
+                        "configuration_status": "unavailable",
+                        "source": "aws_s3_service_guarantee",
+                        "rules": [],
+                    },
+                    "existing_objects": existing_objects,
+                }
 
             raise
+
+        configuration = response.get("ServerSideEncryptionConfiguration")
+
+        if not isinstance(configuration, dict):
+            configuration = {}
+
+        rules = configuration.get("Rules")
+
+        encryption_rules = []
+        malformed_rules_found = False
+
+        if isinstance(rules, list):
+            for rule in rules:
+                if not isinstance(rule, dict):
+                    malformed_rules_found = True
+                    continue
+
+                default_encryption = rule.get("ApplyServerSideEncryptionByDefault")
+
+                if not isinstance(default_encryption, dict):
+                    malformed_rules_found = True
+                    continue
+
+                algorithm = default_encryption.get("SSEAlgorithm")
+
+                if not isinstance(algorithm, str) or not algorithm:
+                    malformed_rules_found = True
+                    continue
+
+                kms_key_id = default_encryption.get("KMSMasterKeyID")
+                bucket_key_enabled = rule.get("BucketKeyEnabled")
+
+                encryption_rules.append(
+                    {
+                        "algorithm": algorithm,
+                        "kms_key_id": (
+                            kms_key_id if isinstance(kms_key_id, str) else None
+                        ),
+                        "bucket_key_enabled": (
+                            bucket_key_enabled
+                            if isinstance(bucket_key_enabled, bool)
+                            else None
+                        ),
+                    }
+                )
+
+        if encryption_rules and malformed_rules_found:
+            configuration_status = "partially_recognized"
+            source = "bucket_configuration"
+
+        elif encryption_rules:
+            configuration_status = "configured"
+            source = "bucket_configuration"
+
+        else:
+            configuration_status = "unrecognized_response"
+            source = "aws_s3_service_guarantee"
+
+        return {
+            "new_object_default": {
+                "status": "enabled",
+                "configuration_status": configuration_status,
+                "source": source,
+                "rules": encryption_rules,
+            },
+            "existing_objects": existing_objects,
+        }
 
     def _get_bucket_tags(self, bucket_name: str) -> dict[str, str]:
         """Retrieve the bucket's tags."""

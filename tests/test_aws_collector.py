@@ -64,7 +64,24 @@ def test_collect_s3_bucket_converts_to_cloud_resource():
 
     assert resource.properties["public_access"] is True
     assert resource.properties["public_acl"] is True
-    assert resource.properties["encryption"] is True
+
+    assert resource.properties["encryption"] == {
+        "new_object_default": {
+            "status": "enabled",
+            "configuration_status": "configured",
+            "source": "bucket_configuration",
+            "rules": [
+                {
+                    "algorithm": "AES256",
+                    "kms_key_id": None,
+                    "bucket_key_enabled": None,
+                }
+            ],
+        },
+        "existing_objects": {
+            "status": "not_assessed",
+        },
+    }
 
     assert resource.properties["block_public_access"] == {
         "BlockPublicAcls": True,
@@ -212,3 +229,80 @@ def test_block_public_access_returns_none_when_access_is_denied():
     result = collector._get_block_public_access("company-backups")
 
     assert result is None
+
+
+def test_encryption_uses_aws_default_when_configuration_is_missing():
+    s3_client = Mock()
+
+    s3_client.get_bucket_encryption.side_effect = ClientError(
+        {
+            "Error": {
+                "Code": "ServerSideEncryptionConfigurationNotFoundError",
+                "Message": "Configuration not found",
+            }
+        },
+        "GetBucketEncryption",
+    )
+
+    collector = AWSCollector(s3_client=s3_client)
+
+    result = collector._get_encryption("company-backups")
+
+    assert result["new_object_default"]["status"] == "enabled"
+    assert result["new_object_default"]["configuration_status"] == "not_configured"
+    assert result["new_object_default"]["source"] == "aws_s3_default"
+    assert result["new_object_default"]["rules"][0]["algorithm"] == "AES256"
+    assert result["existing_objects"]["status"] == "not_assessed"
+
+
+def test_encryption_preserves_aws_default_when_access_is_denied():
+    s3_client = Mock()
+
+    s3_client.get_bucket_encryption.side_effect = ClientError(
+        {
+            "Error": {
+                "Code": "AccessDenied",
+                "Message": "Access denied",
+            }
+        },
+        "GetBucketEncryption",
+    )
+
+    collector = AWSCollector(s3_client=s3_client)
+
+    result = collector._get_encryption("company-backups")
+
+    assert result["new_object_default"]["status"] == "enabled"
+    assert result["new_object_default"]["configuration_status"] == "unavailable"
+    assert result["new_object_default"]["source"] == "aws_s3_service_guarantee"
+    assert result["new_object_default"]["rules"] == []
+    assert result["existing_objects"]["status"] == "not_assessed"
+
+
+def test_encryption_collects_kms_configuration_details():
+    s3_client = Mock()
+
+    s3_client.get_bucket_encryption.return_value = {
+        "ServerSideEncryptionConfiguration": {
+            "Rules": [
+                {
+                    "ApplyServerSideEncryptionByDefault": {
+                        "SSEAlgorithm": "aws:kms",
+                        "KMSMasterKeyID": "example-kms-key-id",
+                    },
+                    "BucketKeyEnabled": True,
+                }
+            ]
+        }
+    }
+
+    collector = AWSCollector(s3_client=s3_client)
+
+    result = collector._get_encryption("company-backups")
+
+    encryption_rule = result["new_object_default"]["rules"][0]
+
+    assert encryption_rule["algorithm"] == "aws:kms"
+    assert encryption_rule["kms_key_id"] == "example-kms-key-id"
+    assert encryption_rule["bucket_key_enabled"] is True
+    assert result["existing_objects"]["status"] == "not_assessed"

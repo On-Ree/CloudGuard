@@ -255,3 +255,103 @@ def test_unknown_acl_permission_is_not_treated_as_safe():
 
     assert isinstance(finding, Finding)
     assert finding.severity == "HIGH"
+
+
+def test_structured_storage_encryption_disabled():
+    resource = create_storage_resource(
+        properties={
+            "encryption": {
+                "new_object_default": {
+                    "status": "disabled",
+                },
+                "existing_objects": {
+                    "status": "not_assessed",
+                },
+            }
+        }
+    )
+
+    finding = check_storage_encryption(resource)
+
+    assert isinstance(finding, Finding)
+    assert finding.rule_id == "STORAGE002"
+    assert finding.severity == "HIGH"
+    assert "default encryption" in finding.description
+
+
+def test_structured_storage_encryption_enabled():
+    resource = create_storage_resource(
+        properties={
+            "encryption": {
+                "new_object_default": {
+                    "status": "enabled",
+                },
+                "existing_objects": {
+                    "status": "not_assessed",
+                },
+            }
+        }
+    )
+
+    finding = check_storage_encryption(resource)
+
+    assert finding is None
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["unknown", "unavailable", "not_assessed"],
+)
+def test_unknown_encryption_status_does_not_generate_finding(status):
+    resource = create_storage_resource(
+        properties={
+            "encryption": {
+                "new_object_default": {
+                    "status": status,
+                },
+                "existing_objects": {
+                    "status": "not_assessed",
+                },
+            }
+        }
+    )
+
+    finding = check_storage_encryption(resource)
+
+    assert finding is None
+
+
+def test_unassessed_existing_objects_do_not_generate_finding():
+    resource = create_storage_resource(
+        properties={
+            "encryption": {
+                "new_object_default": {
+                    "status": "enabled",
+                },
+                "existing_objects": {
+                    "status": "not_assessed",
+                },
+            }
+        }
+    )
+
+    finding = check_storage_encryption(resource)
+
+    assert finding is None
+
+
+def test_malformed_structured_encryption_evidence_does_not_generate_finding():
+    resource = create_storage_resource(
+        properties={
+            "encryption": {
+                "new_object_default": None,
+                "existing_objects": {
+                    "status": "not_assessed",
+                },
+            }
+        }
+    )
+
+    finding = check_storage_encryption(resource)
+
+    assert finding is None
