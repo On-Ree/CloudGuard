@@ -8,9 +8,16 @@ from cloudguard.collectors.aws import AWSCollector
 def test_collect_s3_bucket_converts_to_cloud_resource():
     s3_client = Mock()
 
-    s3_client.list_buckets.return_value = {"Buckets": [{"Name": "company-backups"}]}
-
-    s3_client.get_bucket_location.return_value = {"LocationConstraint": "eu-west-1"}
+    s3_client.get_paginator.return_value.paginate.return_value = [
+        {
+            "Buckets": [
+                {
+                    "Name": "company-backups",
+                    "BucketRegion": "eu-west-1",
+                }
+            ]
+        }
+    ]
 
     s3_client.get_bucket_policy_status.return_value = {
         "PolicyStatus": {"IsPublic": True}
@@ -78,9 +85,7 @@ def test_collect_s3_bucket_converts_to_cloud_resource():
                 }
             ],
         },
-        "existing_objects": {
-            "status": "not_assessed",
-        },
+        "existing_objects": {"status": "not_assessed"},
     }
 
     assert resource.properties["block_public_access"] == {
@@ -91,7 +96,11 @@ def test_collect_s3_bucket_converts_to_cloud_resource():
     }
 
     assert resource.properties["tag_collection_status"] == "available"
+    assert resource.properties["region_collection_status"] == "available"
     assert resource.tags["Environment"] == "production"
+
+    s3_client.get_paginator.assert_called_once_with("list_buckets")
+    s3_client.head_bucket.assert_not_called()
 
 
 def test_public_acl_returns_false_when_no_public_grants():
@@ -352,14 +361,20 @@ def test_bucket_tags_returns_empty_dict_when_no_tag_set_exists():
 def test_collect_continues_when_one_bucket_tag_access_is_denied():
     s3_client = Mock()
 
-    s3_client.list_buckets.return_value = {
-        "Buckets": [
-            {"Name": "restricted-bucket"},
-            {"Name": "accessible-bucket"},
-        ]
-    }
-
-    s3_client.get_bucket_location.return_value = {"LocationConstraint": "eu-west-1"}
+    s3_client.get_paginator.return_value.paginate.return_value = [
+        {
+            "Buckets": [
+                {
+                    "Name": "restricted-bucket",
+                    "BucketRegion": "eu-west-1",
+                },
+                {
+                    "Name": "accessible-bucket",
+                    "BucketRegion": "eu-west-1",
+                },
+            ]
+        }
+    ]
 
     s3_client.get_bucket_policy_status.return_value = {
         "PolicyStatus": {"IsPublic": False}
@@ -413,3 +428,238 @@ def test_collect_continues_when_one_bucket_tag_access_is_denied():
     assert accessible.name == "accessible-bucket"
     assert accessible.tags == {"Environment": "production"}
     assert accessible.properties["tag_collection_status"] == "available"
+
+
+def test_get_bucket_region_reads_head_bucket_response_header():
+    s3_client = Mock()
+
+    s3_client.head_bucket.return_value = {
+        "ResponseMetadata": {
+            "HTTPHeaders": {
+                "x-amz-bucket-region": "ap-southeast-2",
+            }
+        }
+    }
+
+    collector = AWSCollector(s3_client=s3_client)
+
+    result = collector._get_bucket_region("company-backups")
+
+    assert result == "ap-southeast-2"
+    s3_client.head_bucket.assert_called_once_with(Bucket="company-backups")
+
+
+def test_get_bucket_region_reads_header_from_access_denied_response():
+    s3_client = Mock()
+
+    s3_client.head_bucket.side_effect = ClientError(
+        {
+            "Error": {
+                "Code": "AccessDenied",
+                "Message": "Access denied",
+            },
+            "ResponseMetadata": {
+                "HTTPHeaders": {
+                    "x-amz-bucket-region": "eu-west-1",
+                }
+            },
+        },
+        "HeadBucket",
+    )
+
+    collector = AWSCollector(s3_client=s3_client)
+
+    result = collector._get_bucket_region("company-backups")
+
+    assert result == "eu-west-1"
+
+
+def test_get_bucket_region_returns_none_when_header_is_unavailable():
+    s3_client = Mock()
+
+    s3_client.head_bucket.return_value = {
+        "ResponseMetadata": {
+            "HTTPHeaders": {},
+        }
+    }
+
+    collector = AWSCollector(s3_client=s3_client)
+
+    result = collector._get_bucket_region("company-backups")
+
+    assert result is None
+
+
+def test_collect_uses_multiple_pages_and_preserves_bucket_regions():
+    s3_client = Mock()
+
+    s3_client.get_paginator.return_value.paginate.return_value = [
+        {
+            "Buckets": [
+                {
+                    "Name": "bucket-one",
+                    "BucketRegion": "us-east-1",
+                }
+            ]
+        },
+        {
+            "Buckets": [
+                {
+                    "Name": "bucket-two",
+                    "BucketRegion": "af-south-1",
+                }
+            ]
+        },
+    ]
+
+    s3_client.get_bucket_policy_status.return_value = {
+        "PolicyStatus": {"IsPublic": False}
+    }
+
+    s3_client.get_bucket_acl.return_value = {"Grants": []}
+
+    s3_client.get_public_access_block.return_value = {
+        "PublicAccessBlockConfiguration": {
+            "BlockPublicAcls": False,
+            "IgnorePublicAcls": False,
+            "BlockPublicPolicy": False,
+            "RestrictPublicBuckets": False,
+        }
+    }
+
+    s3_client.get_bucket_encryption.return_value = {
+        "ServerSideEncryptionConfiguration": {
+            "Rules": [
+                {"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}
+            ]
+        }
+    }
+
+    s3_client.get_bucket_tagging.return_value = {
+        "TagSet": [{"Key": "Environment", "Value": "production"}]
+    }
+
+    collector = AWSCollector(s3_client=s3_client)
+
+    resources = collector.collect()
+
+    assert len(resources) == 2
+    assert resources[0].name == "bucket-one"
+    assert resources[0].region == "us-east-1"
+    assert resources[1].name == "bucket-two"
+    assert resources[1].region == "af-south-1"
+
+    paginator = s3_client.get_paginator.return_value
+    paginator.paginate.assert_called_once_with(PaginationConfig={"PageSize": 1000})
+
+    s3_client.head_bucket.assert_not_called()
+
+
+def test_collect_uses_head_bucket_when_bucket_region_is_missing():
+    s3_client = Mock()
+
+    s3_client.get_paginator.return_value.paginate.return_value = [
+        {
+            "Buckets": [
+                {"Name": "legacy-bucket"},
+            ]
+        }
+    ]
+
+    s3_client.head_bucket.return_value = {
+        "ResponseMetadata": {
+            "HTTPHeaders": {
+                "x-amz-bucket-region": "af-south-1",
+            }
+        }
+    }
+
+    s3_client.get_bucket_policy_status.return_value = {
+        "PolicyStatus": {"IsPublic": False}
+    }
+    s3_client.get_bucket_acl.return_value = {"Grants": []}
+    s3_client.get_public_access_block.side_effect = ClientError(
+        {
+            "Error": {
+                "Code": "NoSuchPublicAccessBlockConfiguration",
+                "Message": "Configuration not found",
+            }
+        },
+        "GetPublicAccessBlock",
+    )
+    s3_client.get_bucket_encryption.return_value = {
+        "ServerSideEncryptionConfiguration": {
+            "Rules": [
+                {"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}
+            ]
+        }
+    }
+    s3_client.get_bucket_tagging.return_value = {
+        "TagSet": [{"Key": "Environment", "Value": "production"}]
+    }
+
+    collector = AWSCollector(s3_client=s3_client)
+
+    resources = collector.collect()
+
+    assert len(resources) == 1
+    assert resources[0].region == "af-south-1"
+    assert resources[0].properties["region_collection_status"] == "available"
+
+    s3_client.head_bucket.assert_called_once_with(Bucket="legacy-bucket")
+
+
+def test_collect_records_unknown_region_when_fallback_has_no_region():
+    s3_client = Mock()
+
+    s3_client.get_paginator.return_value.paginate.return_value = [
+        {
+            "Buckets": [
+                {"Name": "unknown-region-bucket"},
+            ]
+        }
+    ]
+
+    s3_client.head_bucket.return_value = {
+        "ResponseMetadata": {
+            "HTTPHeaders": {},
+        }
+    }
+
+    s3_client.get_bucket_policy_status.return_value = {
+        "PolicyStatus": {"IsPublic": False}
+    }
+    s3_client.get_bucket_acl.return_value = {"Grants": []}
+    s3_client.get_public_access_block.side_effect = ClientError(
+        {
+            "Error": {
+                "Code": "NoSuchPublicAccessBlockConfiguration",
+                "Message": "Configuration not found",
+            }
+        },
+        "GetPublicAccessBlock",
+    )
+    s3_client.get_bucket_encryption.return_value = {
+        "ServerSideEncryptionConfiguration": {
+            "Rules": [
+                {"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}
+            ]
+        }
+    }
+    s3_client.get_bucket_tagging.side_effect = ClientError(
+        {
+            "Error": {
+                "Code": "NoSuchTagSet",
+                "Message": "No tags configured",
+            }
+        },
+        "GetBucketTagging",
+    )
+
+    collector = AWSCollector(s3_client=s3_client)
+
+    resources = collector.collect()
+
+    assert len(resources) == 1
+    assert resources[0].region == "unknown"
+    assert resources[0].properties["region_collection_status"] == "unavailable"

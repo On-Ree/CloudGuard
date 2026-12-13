@@ -30,20 +30,28 @@ class AWSCollector(BaseCollector):
 
         return error.response.get("Error", {}).get("Code", "")
 
-    def _get_bucket_region(self, bucket_name: str) -> str:
-        """Retrieve the AWS region containing a bucket."""
+    def _get_bucket_region(self, bucket_name: str) -> str | None:
+        """Retrieve a bucket's region using the HeadBucket response."""
 
-        response = self.s3_client.get_bucket_location(Bucket=bucket_name)
+        try:
+            response = self.s3_client.head_bucket(Bucket=bucket_name)
 
-        region = response.get("LocationConstraint")
+        except ClientError as error:
+            # S3 may return the bucket region even when access is denied.
+            response = error.response
 
-        if region is None:
-            return "us-east-1"
+        metadata = response.get("ResponseMetadata", {})
+        headers = metadata.get("HTTPHeaders", {})
 
-        if region == "EU":
-            return "eu-west-1"
+        if not isinstance(headers, dict):
+            return None
 
-        return region
+        region = headers.get("x-amz-bucket-region")
+
+        if isinstance(region, str) and region.strip():
+            return region.strip()
+
+        return None
 
     def _get_public_access(self, bucket_name: str) -> bool | None:
         """Check whether the bucket policy allows public access."""
@@ -271,39 +279,59 @@ class AWSCollector(BaseCollector):
             raise
 
     def collect(self) -> list[CloudResource]:
-        """Collect S3 buckets and convert them into CloudResource objects."""
+        """Collect S3 buckets using paginated discovery."""
 
-        response = self.s3_client.list_buckets()
+        paginator = self.s3_client.get_paginator("list_buckets")
 
         resources = []
 
-        for bucket in response.get("Buckets", []):
-            bucket_name = bucket["Name"]
+        for page in paginator.paginate(PaginationConfig={"PageSize": 1000}):
+            for bucket in page.get("Buckets", []):
+                bucket_name = bucket["Name"]
 
-            public_acl_details = self._get_public_acl_details(bucket_name)
-            tags = self._get_bucket_tags(bucket_name)
+                # Prefer the region supplied by ListBuckets.
+                bucket_region = bucket.get("BucketRegion")
 
-            resource = CloudResource(
-                id=f"arn:aws:s3:::{bucket_name}",
-                provider="aws",
-                resource_type="storage_bucket",
-                name=bucket_name,
-                region=self._get_bucket_region(bucket_name),
-                properties={
-                    "public_access": self._get_public_access(bucket_name),
-                    "public_acl": (
-                        None if public_acl_details is None else bool(public_acl_details)
-                    ),
-                    "public_acl_details": public_acl_details,
-                    "block_public_access": self._get_block_public_access(bucket_name),
-                    "encryption": self._get_encryption(bucket_name),
-                    "tag_collection_status": (
-                        "unavailable" if tags is None else "available"
-                    ),
-                },
-                tags=tags if tags is not None else {},
-            )
+                if not isinstance(bucket_region, str) or not bucket_region.strip():
+                    bucket_region = self._get_bucket_region(bucket_name)
 
-            resources.append(resource)
+                region_available = isinstance(bucket_region, str) and bool(
+                    bucket_region.strip()
+                )
+
+                region = bucket_region.strip() if region_available else "unknown"
+
+                public_acl_details = self._get_public_acl_details(bucket_name)
+                tags = self._get_bucket_tags(bucket_name)
+
+                resource = CloudResource(
+                    id=f"arn:aws:s3:::{bucket_name}",
+                    provider="aws",
+                    resource_type="storage_bucket",
+                    name=bucket_name,
+                    region=region,
+                    properties={
+                        "public_access": self._get_public_access(bucket_name),
+                        "public_acl": (
+                            None
+                            if public_acl_details is None
+                            else bool(public_acl_details)
+                        ),
+                        "public_acl_details": public_acl_details,
+                        "block_public_access": self._get_block_public_access(
+                            bucket_name
+                        ),
+                        "encryption": self._get_encryption(bucket_name),
+                        "tag_collection_status": (
+                            "unavailable" if tags is None else "available"
+                        ),
+                        "region_collection_status": (
+                            "available" if region_available else "unavailable"
+                        ),
+                    },
+                    tags=tags if tags is not None else {},
+                )
+
+                resources.append(resource)
 
         return resources
