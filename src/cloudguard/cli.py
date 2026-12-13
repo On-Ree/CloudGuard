@@ -9,6 +9,28 @@ from cloudguard.reporter import generate_json_report
 from cloudguard.scanner import scan_resources
 
 
+def _collect_aws_resources():
+    """Collect live AWS resources using the AWS collector."""
+
+    try:
+        from botocore.exceptions import BotoCoreError, ClientError
+
+        from cloudguard.collectors.aws import AWSCollector
+
+    except ImportError as exc:
+        raise RuntimeError(
+            "AWS scanning requires the optional dependencies. "
+            'Install them with: pip install -e ".[aws]"'
+        ) from exc
+
+    try:
+        collector = AWSCollector()
+        return collector.collect()
+
+    except (BotoCoreError, ClientError) as exc:
+        raise RuntimeError(f"AWS collection failed: {exc}") from exc
+
+
 def _display_results(
     resources_count: int,
     findings,
@@ -67,13 +89,20 @@ def main(argv: list[str] | None = None) -> int:
 
     scan_parser = subparsers.add_parser(
         "scan",
-        help="Scan cloud resources from a JSON file.",
+        help="Scan cloud resources from JSON or a cloud provider.",
     )
 
     scan_parser.add_argument(
         "file",
+        nargs="?",
         type=Path,
-        help="Path to the cloud resources JSON file.",
+        help="Path to a cloud resources JSON file.",
+    )
+
+    scan_parser.add_argument(
+        "--provider",
+        choices=("aws",),
+        help="Cloud provider for live scanning. Currently supported: aws.",
     )
 
     scan_parser.add_argument(
@@ -91,8 +120,18 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "scan":
+        if args.file is None and args.provider is None:
+            scan_parser.error("provide a JSON file or specify --provider aws.")
+
+        if args.file is not None and args.provider is not None:
+            scan_parser.error("choose either a JSON file or --provider aws, not both.")
+
         try:
-            resources = load_resources(args.file)
+            if args.provider == "aws":
+                resources = _collect_aws_resources()
+            else:
+                resources = load_resources(args.file)
+
             findings = scan_resources(resources)
 
             if args.output:
@@ -109,7 +148,7 @@ def main(argv: list[str] | None = None) -> int:
                     output_path=args.html,
                 )
 
-        except (OSError, ValueError, TypeError) as exc:
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
             print(
                 f"CloudGuard error: {exc}",
                 file=sys.stderr,
