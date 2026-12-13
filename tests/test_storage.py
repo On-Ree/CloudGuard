@@ -355,3 +355,16 @@ def test_malformed_structured_encryption_evidence_does_not_generate_finding():
     finding = check_storage_encryption(resource)
 
     assert finding is None
+
+
+def test_unavailable_tag_collection_does_not_generate_missing_tag_finding():
+    resource = create_storage_resource(
+        properties={
+            "tag_collection_status": "unavailable",
+        },
+        tags={},
+    )
+
+    finding = check_environment_tag(resource)
+
+    assert finding is None

@@ -90,6 +90,7 @@ def test_collect_s3_bucket_converts_to_cloud_resource():
         "RestrictPublicBuckets": True,
     }
 
+    assert resource.properties["tag_collection_status"] == "available"
     assert resource.tags["Environment"] == "production"
 
 
@@ -306,3 +307,109 @@ def test_encryption_collects_kms_configuration_details():
     assert encryption_rule["kms_key_id"] == "example-kms-key-id"
     assert encryption_rule["bucket_key_enabled"] is True
     assert result["existing_objects"]["status"] == "not_assessed"
+
+
+def test_bucket_tags_returns_none_when_access_is_denied():
+    s3_client = Mock()
+
+    s3_client.get_bucket_tagging.side_effect = ClientError(
+        {
+            "Error": {
+                "Code": "AccessDenied",
+                "Message": "Access denied",
+            }
+        },
+        "GetBucketTagging",
+    )
+
+    collector = AWSCollector(s3_client=s3_client)
+
+    result = collector._get_bucket_tags("company-backups")
+
+    assert result is None
+
+
+def test_bucket_tags_returns_empty_dict_when_no_tag_set_exists():
+    s3_client = Mock()
+
+    s3_client.get_bucket_tagging.side_effect = ClientError(
+        {
+            "Error": {
+                "Code": "NoSuchTagSet",
+                "Message": "The bucket has no tag set",
+            }
+        },
+        "GetBucketTagging",
+    )
+
+    collector = AWSCollector(s3_client=s3_client)
+
+    result = collector._get_bucket_tags("company-backups")
+
+    assert result == {}
+
+
+def test_collect_continues_when_one_bucket_tag_access_is_denied():
+    s3_client = Mock()
+
+    s3_client.list_buckets.return_value = {
+        "Buckets": [
+            {"Name": "restricted-bucket"},
+            {"Name": "accessible-bucket"},
+        ]
+    }
+
+    s3_client.get_bucket_location.return_value = {"LocationConstraint": "eu-west-1"}
+
+    s3_client.get_bucket_policy_status.return_value = {
+        "PolicyStatus": {"IsPublic": False}
+    }
+
+    s3_client.get_bucket_acl.return_value = {"Grants": []}
+
+    s3_client.get_public_access_block.return_value = {
+        "PublicAccessBlockConfiguration": {
+            "BlockPublicAcls": False,
+            "IgnorePublicAcls": False,
+            "BlockPublicPolicy": False,
+            "RestrictPublicBuckets": False,
+        }
+    }
+
+    s3_client.get_bucket_encryption.return_value = {
+        "ServerSideEncryptionConfiguration": {
+            "Rules": [
+                {"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}
+            ]
+        }
+    }
+
+    s3_client.get_bucket_tagging.side_effect = [
+        ClientError(
+            {
+                "Error": {
+                    "Code": "AccessDenied",
+                    "Message": "Access denied",
+                }
+            },
+            "GetBucketTagging",
+        ),
+        {"TagSet": [{"Key": "Environment", "Value": "production"}]},
+    ]
+
+    collector = AWSCollector(s3_client=s3_client)
+
+    resources = collector.collect()
+
+    assert len(resources) == 2
+
+    restricted = resources[0]
+    accessible = resources[1]
+
+    assert restricted.name == "restricted-bucket"
+    assert restricted.tags == {}
+    assert restricted.properties["tag_collection_status"] == "unavailable"
+
+    assert accessible.name == "accessible-bucket"
+    assert accessible.tags == {"Environment": "production"}
+    assert accessible.properties["tag_collection_status"] == "available"

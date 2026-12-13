@@ -96,6 +96,15 @@ def check_environment_tag(
     if resource.resource_type != "storage_bucket":
         return None
 
+    # Do not report missing tags when collection was unsuccessful.
+    tag_collection_status = resource.properties.get(
+        "tag_collection_status",
+        "available",
+    )
+
+    if tag_collection_status != "available":
+        return None
+
     environment = resource.tags.get("Environment")
 
     if not environment:

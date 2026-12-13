@@ -251,8 +251,8 @@ class AWSCollector(BaseCollector):
             "existing_objects": existing_objects,
         }
 
-    def _get_bucket_tags(self, bucket_name: str) -> dict[str, str]:
-        """Retrieve the bucket's tags."""
+    def _get_bucket_tags(self, bucket_name: str) -> dict[str, str] | None:
+        """Retrieve bucket tags, returning None when access is unavailable."""
 
         try:
             response = self.s3_client.get_bucket_tagging(Bucket=bucket_name)
@@ -266,9 +266,7 @@ class AWSCollector(BaseCollector):
                 return {}
 
             if code in ("AccessDenied", "AllAccessDisabled"):
-                raise PermissionError(
-                    f"Cannot inspect tags for bucket '{bucket_name}'."
-                ) from error
+                return None
 
             raise
 
@@ -283,6 +281,7 @@ class AWSCollector(BaseCollector):
             bucket_name = bucket["Name"]
 
             public_acl_details = self._get_public_acl_details(bucket_name)
+            tags = self._get_bucket_tags(bucket_name)
 
             resource = CloudResource(
                 id=f"arn:aws:s3:::{bucket_name}",
@@ -298,8 +297,11 @@ class AWSCollector(BaseCollector):
                     "public_acl_details": public_acl_details,
                     "block_public_access": self._get_block_public_access(bucket_name),
                     "encryption": self._get_encryption(bucket_name),
+                    "tag_collection_status": (
+                        "unavailable" if tags is None else "available"
+                    ),
                 },
-                tags=self._get_bucket_tags(bucket_name),
+                tags=tags if tags is not None else {},
             )
 
             resources.append(resource)
