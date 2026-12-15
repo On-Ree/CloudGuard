@@ -230,19 +230,27 @@ class AWSCollector(BaseCollector):
     def _get_block_public_access(
         self,
         bucket_name: str,
-    ) -> dict[str, bool] | None:
-        """Retrieve the bucket-level Block Public Access settings."""
+    ) -> dict[str, bool | None] | None:
+        """Retrieve bucket-level Block Public Access settings.
+
+        Missing or invalid settings are represented as None because their
+        state cannot be established from the response.
+        """
 
         try:
             response = self.s3_client.get_public_access_block(Bucket=bucket_name)
 
-            configuration = response.get(
-                "PublicAccessBlockConfiguration",
-                {},
-            )
+            configuration = response.get("PublicAccessBlockConfiguration")
+
+            if not isinstance(configuration, dict):
+                return {setting: None for setting in self.PUBLIC_ACCESS_BLOCK_SETTINGS}
 
             return {
-                setting: configuration.get(setting, False)
+                setting: (
+                    configuration[setting]
+                    if isinstance(configuration.get(setting), bool)
+                    else None
+                )
                 for setting in self.PUBLIC_ACCESS_BLOCK_SETTINGS
             }
 

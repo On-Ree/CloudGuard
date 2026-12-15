@@ -221,6 +221,28 @@ def test_block_public_access_returns_false_when_configuration_is_missing():
     }
 
 
+def test_block_public_access_preserves_missing_settings_as_unknown():
+    s3_client = Mock()
+
+    s3_client.get_public_access_block.return_value = {
+        "PublicAccessBlockConfiguration": {
+            "BlockPublicAcls": True,
+            "IgnorePublicAcls": False,
+        }
+    }
+
+    collector = AWSCollector(s3_client=s3_client)
+
+    result = collector._get_block_public_access("company-backups")
+
+    assert result == {
+        "BlockPublicAcls": True,
+        "IgnorePublicAcls": False,
+        "BlockPublicPolicy": None,
+        "RestrictPublicBuckets": None,
+    }
+
+
 def test_block_public_access_returns_none_when_access_is_denied():
     s3_client = Mock()
 
