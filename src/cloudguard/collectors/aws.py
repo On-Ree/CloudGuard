@@ -1,11 +1,11 @@
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from cloudguard.collectors.base import BaseCollector
 from cloudguard.models import CloudResource
 
 
 class AWSCollector(BaseCollector):
-    """Collect S3 bucket configurations from AWS."""
+    """Collect S3 bucket and account-level security configurations."""
 
     PUBLIC_GROUPS = {
         "http://acs.amazonaws.com/groups/global/AllUsers": "AllUsers",
@@ -14,21 +14,127 @@ class AWSCollector(BaseCollector):
         ),
     }
 
-    def __init__(self, s3_client=None):
-        """Initialize the collector with an optional mockable S3 client."""
+    PUBLIC_ACCESS_BLOCK_SETTINGS = (
+        "BlockPublicAcls",
+        "IgnorePublicAcls",
+        "BlockPublicPolicy",
+        "RestrictPublicBuckets",
+    )
+
+    def __init__(
+        self,
+        s3_client=None,
+        sts_client=None,
+        s3control_client=None,
+    ):
+        """Initialize the collector with optional injectable AWS clients."""
 
         if s3_client is None:
             import boto3
 
-            s3_client = boto3.client("s3")
+            session = boto3.Session()
+
+            s3_client = session.client("s3")
+
+            if sts_client is None:
+                sts_client = session.client("sts")
+
+            if s3control_client is None:
+                s3control_client = session.client("s3control")
 
         self.s3_client = s3_client
+        self.sts_client = sts_client
+        self.s3control_client = s3control_client
 
     @staticmethod
     def _error_code(error: ClientError) -> str:
         """Extract the AWS error code from a ClientError."""
 
         return error.response.get("Error", {}).get("Code", "")
+
+    def _get_account_public_access_block(self) -> dict[str, object]:
+        """Retrieve effective account-level S3 Block Public Access settings."""
+
+        unavailable = {
+            "status": "unavailable",
+            "configuration": None,
+        }
+
+        if self.sts_client is None or self.s3control_client is None:
+            return unavailable
+
+        try:
+            identity = self.sts_client.get_caller_identity()
+
+        except (BotoCoreError, ClientError):
+            return unavailable
+
+        if not isinstance(identity, dict):
+            return {
+                "status": "unrecognized",
+                "configuration": None,
+            }
+
+        account_id = identity.get("Account")
+
+        if (
+            not isinstance(account_id, str)
+            or len(account_id) != 12
+            or not account_id.isdigit()
+        ):
+            return {
+                "status": "unrecognized",
+                "configuration": None,
+            }
+
+        try:
+            response = self.s3control_client.get_public_access_block(
+                AccountId=account_id
+            )
+
+        except ClientError as error:
+            code = self._error_code(error)
+
+            if code == "NoSuchPublicAccessBlockConfiguration":
+                return {
+                    "status": "not_configured",
+                    "configuration": {
+                        setting: False for setting in self.PUBLIC_ACCESS_BLOCK_SETTINGS
+                    },
+                }
+
+            if code in ("AccessDenied", "AllAccessDisabled"):
+                return unavailable
+
+            raise
+
+        except BotoCoreError:
+            return unavailable
+
+        configuration = response.get("PublicAccessBlockConfiguration")
+
+        if not isinstance(configuration, dict):
+            return {
+                "status": "unrecognized",
+                "configuration": None,
+            }
+
+        settings = {}
+        configuration_complete = True
+
+        for setting in self.PUBLIC_ACCESS_BLOCK_SETTINGS:
+            value = configuration.get(setting)
+
+            if isinstance(value, bool):
+                settings[setting] = value
+            else:
+                settings[setting] = None
+                configuration_complete = False
+
+        return {
+            "status": ("configured" if configuration_complete else "unrecognized"),
+            "configuration": settings,
+        }
 
     def _get_bucket_region(self, bucket_name: str) -> str | None:
         """Retrieve a bucket's region using the HeadBucket response."""
@@ -72,7 +178,10 @@ class AWSCollector(BaseCollector):
 
             raise
 
-    def _get_public_acl_details(self, bucket_name: str) -> list[dict[str, str]] | None:
+    def _get_public_acl_details(
+        self,
+        bucket_name: str,
+    ) -> list[dict[str, str]] | None:
         """Retrieve details of broad-access grants on a bucket ACL."""
 
         try:
@@ -118,33 +227,30 @@ class AWSCollector(BaseCollector):
 
         return bool(details)
 
-    def _get_block_public_access(self, bucket_name: str) -> dict[str, bool] | None:
+    def _get_block_public_access(
+        self,
+        bucket_name: str,
+    ) -> dict[str, bool] | None:
         """Retrieve the bucket-level Block Public Access settings."""
 
         try:
             response = self.s3_client.get_public_access_block(Bucket=bucket_name)
 
-            configuration = response.get("PublicAccessBlockConfiguration", {})
-
-            settings = (
-                "BlockPublicAcls",
-                "IgnorePublicAcls",
-                "BlockPublicPolicy",
-                "RestrictPublicBuckets",
+            configuration = response.get(
+                "PublicAccessBlockConfiguration",
+                {},
             )
 
-            return {setting: configuration.get(setting, False) for setting in settings}
+            return {
+                setting: configuration.get(setting, False)
+                for setting in self.PUBLIC_ACCESS_BLOCK_SETTINGS
+            }
 
         except ClientError as error:
             code = self._error_code(error)
 
             if code == "NoSuchPublicAccessBlockConfiguration":
-                return {
-                    "BlockPublicAcls": False,
-                    "IgnorePublicAcls": False,
-                    "BlockPublicPolicy": False,
-                    "RestrictPublicBuckets": False,
-                }
+                return {setting: False for setting in self.PUBLIC_ACCESS_BLOCK_SETTINGS}
 
             if code in ("AccessDenied", "AllAccessDisabled"):
                 return None
@@ -279,15 +385,24 @@ class AWSCollector(BaseCollector):
             raise
 
     def collect(self) -> list[CloudResource]:
-        """Collect S3 buckets using paginated discovery."""
+        """Collect S3 buckets and their security configurations."""
 
         paginator = self.s3_client.get_paginator("list_buckets")
 
         resources = []
+        account_block_public_access = None
+        account_configuration_collected = False
 
         for page in paginator.paginate(PaginationConfig={"PageSize": 1000}):
             for bucket in page.get("Buckets", []):
                 bucket_name = bucket["Name"]
+
+                # Collect account-level settings once per scan.
+                if not account_configuration_collected:
+                    account_block_public_access = (
+                        self._get_account_public_access_block()
+                    )
+                    account_configuration_collected = True
 
                 # Prefer the region supplied by ListBuckets.
                 bucket_region = bucket.get("BucketRegion")
@@ -295,14 +410,27 @@ class AWSCollector(BaseCollector):
                 if not isinstance(bucket_region, str) or not bucket_region.strip():
                     bucket_region = self._get_bucket_region(bucket_name)
 
-                region_available = isinstance(bucket_region, str) and bool(
-                    bucket_region.strip()
-                )
+                region_available = isinstance(
+                    bucket_region,
+                    str,
+                ) and bool(bucket_region.strip())
 
                 region = bucket_region.strip() if region_available else "unknown"
 
                 public_acl_details = self._get_public_acl_details(bucket_name)
                 tags = self._get_bucket_tags(bucket_name)
+
+                account_evidence = {
+                    "status": account_block_public_access["status"],
+                    "configuration": (
+                        dict(account_block_public_access["configuration"])
+                        if isinstance(
+                            account_block_public_access["configuration"],
+                            dict,
+                        )
+                        else None
+                    ),
+                }
 
                 resource = CloudResource(
                     id=f"arn:aws:s3:::{bucket_name}",
@@ -318,9 +446,10 @@ class AWSCollector(BaseCollector):
                             else bool(public_acl_details)
                         ),
                         "public_acl_details": public_acl_details,
-                        "block_public_access": self._get_block_public_access(
-                            bucket_name
+                        "block_public_access": (
+                            self._get_block_public_access(bucket_name)
                         ),
+                        "account_block_public_access": account_evidence,
                         "encryption": self._get_encryption(bucket_name),
                         "tag_collection_status": (
                             "unavailable" if tags is None else "available"

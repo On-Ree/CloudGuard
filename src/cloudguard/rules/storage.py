@@ -139,6 +139,38 @@ def _get_acl_grant_severity(grantee: str, permission: str) -> str:
     return "MEDIUM"
 
 
+def _get_account_public_access_setting(
+    resource: CloudResource,
+    setting: str,
+) -> bool | None:
+    """Return verified account-level Block Public Access evidence."""
+
+    evidence = resource.properties.get("account_block_public_access")
+
+    if not isinstance(evidence, dict):
+        return None
+
+    status = evidence.get("status")
+
+    # A partially recognized response can still provide reliable
+    # evidence for an individual Boolean setting.
+    if status not in (
+        "configured",
+        "not_configured",
+        "unrecognized",
+    ):
+        return None
+
+    configuration = evidence.get("configuration")
+
+    if not isinstance(configuration, dict):
+        return None
+
+    value = configuration.get(setting)
+
+    return value if isinstance(value, bool) else None
+
+
 def check_broad_storage_acl_access(
     resource: CloudResource,
 ) -> Finding | None:
@@ -155,11 +187,31 @@ def check_broad_storage_acl_access(
 
     block_public_access = resource.properties.get("block_public_access")
 
-    # Bucket-level IgnorePublicAcls neutralizes the bucket's public ACL grants.
-    if (
-        isinstance(block_public_access, dict)
-        and block_public_access.get("IgnorePublicAcls") is True
-    ):
+    bucket_ignore_public_acls = None
+    bucket_block_public_acls = None
+
+    if isinstance(block_public_access, dict):
+        ignore_value = block_public_access.get("IgnorePublicAcls")
+        block_value = block_public_access.get("BlockPublicAcls")
+
+        if isinstance(ignore_value, bool):
+            bucket_ignore_public_acls = ignore_value
+
+        if isinstance(block_value, bool):
+            bucket_block_public_acls = block_value
+
+    account_ignore_public_acls = _get_account_public_access_setting(
+        resource,
+        "IgnorePublicAcls",
+    )
+
+    account_block_public_acls = _get_account_public_access_setting(
+        resource,
+        "BlockPublicAcls",
+    )
+
+    # Either effective IgnorePublicAcls setting neutralizes public ACL grants.
+    if bucket_ignore_public_acls is True or account_ignore_public_acls is True:
         return None
 
     relevant_grants = []
@@ -213,33 +265,65 @@ def check_broad_storage_acl_access(
 
     grant_summary = "; ".join(grant_descriptions)
 
-    if block_public_access is None:
-        exposure_context = (
-            "Bucket-level Block Public Access settings could not be inspected, "
-            "so the effective impact of these grants is unknown."
+    exposure_context = []
+    unknown_settings = []
+
+    # BlockPublicAcls prevents certain new public ACL operations.
+    # It does not neutralize existing ACL grants.
+    if bucket_block_public_acls is True:
+        exposure_context.append(
+            "Bucket-level BlockPublicAcls is enabled, but it does not "
+            "neutralize existing ACL grants."
         )
 
-    elif not isinstance(block_public_access, dict) or not isinstance(
-        block_public_access.get("IgnorePublicAcls"), bool
-    ):
-        exposure_context = (
-            "Bucket-level IgnorePublicAcls configuration is incomplete. "
-            "The effective impact of these grants is unknown."
+    if account_block_public_acls is True:
+        exposure_context.append(
+            "Account-level BlockPublicAcls is enabled, but it does not "
+            "neutralize existing ACL grants."
         )
 
-    elif block_public_access.get("BlockPublicAcls") is True:
-        exposure_context = (
-            "BlockPublicAcls is enabled, but that setting does not neutralize "
-            "existing ACL grants. IgnorePublicAcls is not enabled at the "
-            "bucket level. Other AWS controls may still affect effective access."
+    if bucket_ignore_public_acls is None:
+        unknown_settings.append(
+            "Bucket-level IgnorePublicAcls configuration could not be confirmed."
         )
+
+    if account_ignore_public_acls is None:
+        account_evidence = resource.properties.get("account_block_public_access")
+
+        if (
+            isinstance(account_evidence, dict)
+            and account_evidence.get("status") == "unavailable"
+        ):
+            unknown_settings.append(
+                "Account-level IgnorePublicAcls settings could not be inspected."
+            )
+
+        elif (
+            isinstance(account_evidence, dict)
+            and account_evidence.get("status") == "unrecognized"
+        ):
+            unknown_settings.append(
+                "Account-level IgnorePublicAcls configuration was incomplete "
+                "or unrecognized."
+            )
+
+        else:
+            unknown_settings.append(
+                "Account-level IgnorePublicAcls evidence was not collected."
+            )
+
+    if unknown_settings:
+        exposure_context.extend(unknown_settings)
+        exposure_context.append("The effective impact of these grants is unknown.")
 
     else:
-        exposure_context = (
-            "IgnorePublicAcls is not enabled at the bucket level. "
-            "Account-level or organization-level controls and S3 Object "
-            "Ownership may still affect effective access."
+        exposure_context.append(
+            "Neither bucket-level nor account-level IgnorePublicAcls "
+            "is enabled. Other controls not assessed by this rule, such as "
+            "S3 Object Ownership, may still affect effective access."
         )
+
+    exposure_description = " ".join(exposure_context)
 
     return Finding(
         rule_id="STORAGE004",
@@ -248,14 +332,14 @@ def check_broad_storage_acl_access(
         severity=highest_severity,
         description=(
             f"Storage resource {resource.name} has broad ACL grants: "
-            f"{grant_summary}. {exposure_context} "
+            f"{grant_summary}. {exposure_description} "
             "This finding identifies configured permissions; it does not "
             "independently confirm that the resource is publicly reachable."
         ),
         recommendation=(
             "Remove unnecessary broad ACL grants. Prefer IAM and bucket "
-            "policies with least privilege. Review account-level and "
-            "organization-level Block Public Access settings and S3 Object "
+            "policies with least privilege. Review effective account-level "
+            "and bucket-level Block Public Access settings and S3 Object "
             "Ownership to verify effective exposure."
         ),
     )
