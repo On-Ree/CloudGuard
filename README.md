@@ -115,25 +115,27 @@ source .venv/bin/activate
 
 ### Install dependencies
 
-For JSON-based scanning and development:
+For JSON-based scanning and core development tools:
 
 ```bash
 python -m pip install -e ".[dev]"
 ```
 
-For live AWS scanning as well:
+For live AWS scanning and the complete test suite:
 
 ```bash
 python -m pip install -e ".[dev,aws]"
 ```
 
-The AWS installation includes the optional Boto3 dependency.
+The AWS extra installs Boto3, which is required for live AWS collection and the AWS collector tests.
+
+The AWS collector tests use mocked AWS clients and Botocore Stubber to simulate AWS API responses. They do not require live AWS credentials or access to an actual AWS account.
 
 ## AWS Configuration
 
 Live AWS scanning uses the credentials available through the Boto3 credential provider chain.
 
-Before running a scan:
+Before running a live scan:
 
 1. Configure a supported AWS credential provider.
 2. Ensure the identity has the required read-only permissions.
@@ -213,6 +215,12 @@ These are project-defined initial weights, not an official industry scoring stan
 
 ## Testing
 
+Install the complete development and AWS dependencies before running the full test suite:
+
+```bash
+python -m pip install -e ".[dev,aws]"
+```
+
 Run the automated test suite:
 
 ```bash
@@ -231,7 +239,9 @@ Check formatting:
 ruff format --check .
 ```
 
-The project also includes a cross-platform GitHub Actions workflow for automated testing on supported operating systems and Python versions.
+The AWS tests include both mock-based unit tests and Botocore Stubber tests. Neither requires live AWS credentials.
+
+The project also includes a cross-platform GitHub Actions workflow that runs automated tests on Windows, Linux, and macOS using supported Python versions.
 
 ## Current Limitations
 
