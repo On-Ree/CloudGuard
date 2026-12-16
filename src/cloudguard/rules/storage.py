@@ -25,31 +25,120 @@ SEVERITY_RANK = {
 }
 
 
+def _get_account_public_access_setting(
+    resource: CloudResource,
+    setting: str,
+) -> bool | None:
+    """Return verified account-level Block Public Access evidence."""
+
+    evidence = resource.properties.get("account_block_public_access")
+
+    if not isinstance(evidence, dict):
+        return None
+
+    status = evidence.get("status")
+
+    if status not in (
+        "configured",
+        "not_configured",
+        "unrecognized",
+    ):
+        return None
+
+    configuration = evidence.get("configuration")
+
+    if not isinstance(configuration, dict):
+        return None
+
+    value = configuration.get(setting)
+
+    return value if isinstance(value, bool) else None
+
+
+def _get_public_policy_restriction_context(
+    resource: CloudResource,
+) -> str:
+    """Describe the available RestrictPublicBuckets evidence."""
+
+    bucket_configuration = resource.properties.get("block_public_access")
+
+    bucket_setting = None
+
+    if isinstance(bucket_configuration, dict):
+        value = bucket_configuration.get("RestrictPublicBuckets")
+
+        if isinstance(value, bool):
+            bucket_setting = value
+
+    account_setting = _get_account_public_access_setting(
+        resource,
+        "RestrictPublicBuckets",
+    )
+
+    if bucket_setting is True or account_setting is True:
+        enabled_levels = []
+
+        if bucket_setting is True:
+            enabled_levels.append("bucket-level")
+
+        if account_setting is True:
+            enabled_levels.append("account-level")
+
+        levels = " and ".join(enabled_levels)
+
+        return (
+            f"{levels.capitalize()} RestrictPublicBuckets is enabled. "
+            "AWS restricts public and cross-account access to buckets "
+            "with public policies, subject to AWS service and authorized "
+            "principal exceptions. The policy is still classified as public."
+        )
+
+    if bucket_setting is False and account_setting is False:
+        return (
+            "Neither bucket-level nor account-level RestrictPublicBuckets is enabled."
+        )
+
+    return (
+        "The effective RestrictPublicBuckets configuration could not "
+        "be fully confirmed because some bucket-level or account-level "
+        "evidence is unavailable."
+    )
+
+
 def check_public_storage_access(
     resource: CloudResource,
 ) -> Finding | None:
-    """Detect storage buckets configured for public access."""
+    """Detect storage bucket policies classified as public."""
 
     if resource.resource_type != "storage_bucket":
         return None
 
     public_access = resource.properties.get("public_access")
 
-    if public_access is True:
-        return Finding(
-            rule_id="STORAGE001",
-            resource_id=resource.id,
-            title="Public storage access enabled",
-            severity="CRITICAL",
-            description=(
-                f"Storage resource {resource.name} is configured for public access."
-            ),
-            recommendation=(
-                "Review access policies and restrict public access where unnecessary."
-            ),
-        )
+    if public_access is not True:
+        return None
 
-    return None
+    restriction_context = _get_public_policy_restriction_context(resource)
+
+    return Finding(
+        rule_id="STORAGE001",
+        resource_id=resource.id,
+        title="Public storage bucket policy detected",
+        severity="CRITICAL",
+        description=(
+            f"Storage resource {resource.name} has a bucket policy "
+            f"that AWS classifies as public. {restriction_context} "
+            "This finding identifies policy configuration; it does not "
+            "independently confirm that anonymous users can successfully "
+            "access every object."
+        ),
+        recommendation=(
+            "Review the bucket policy's principals, actions, and "
+            "conditions. Remove unnecessary public access. If public "
+            "access is intentional, verify the effective Block Public "
+            "Access settings and document the business justification."
+        ),
+    )
 
 
 def check_storage_encryption(
@@ -137,38 +226,6 @@ def _get_acl_grant_severity(grantee: str, permission: str) -> str:
         return "HIGH"
 
     return "MEDIUM"
-
-
-def _get_account_public_access_setting(
-    resource: CloudResource,
-    setting: str,
-) -> bool | None:
-    """Return verified account-level Block Public Access evidence."""
-
-    evidence = resource.properties.get("account_block_public_access")
-
-    if not isinstance(evidence, dict):
-        return None
-
-    status = evidence.get("status")
-
-    # A partially recognized response can still provide reliable
-    # evidence for an individual Boolean setting.
-    if status not in (
-        "configured",
-        "not_configured",
-        "unrecognized",
-    ):
-        return None
-
-    configuration = evidence.get("configuration")
-
-    if not isinstance(configuration, dict):
-        return None
-
-    value = configuration.get(setting)
-
-    return value if isinstance(value, bool) else None
 
 
 def check_broad_storage_acl_access(
