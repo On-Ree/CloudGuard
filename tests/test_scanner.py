@@ -36,6 +36,38 @@ def test_scanner_collects_findings_from_multiple_resources():
     assert len(findings) == 2
 
 
+def test_scanner_detects_broad_storage_acl_permissions():
+    bucket = CloudResource(
+        id="bucket-003",
+        provider="aws",
+        resource_type="storage_bucket",
+        name="broad-acl-bucket",
+        region="af-south-1",
+        properties={
+            "public_acl_details": [
+                {
+                    "grantee": "AllUsers",
+                    "permission": "READ",
+                }
+            ],
+            "block_public_access": {
+                "BlockPublicAcls": False,
+                "IgnorePublicAcls": False,
+                "BlockPublicPolicy": False,
+                "RestrictPublicBuckets": False,
+            },
+        },
+        tags={"Environment": "test"},
+    )
+
+    findings = scan_resources([bucket])
+
+    acl_findings = [finding for finding in findings if finding.rule_id == "STORAGE004"]
+
+    assert len(acl_findings) == 1
+    assert acl_findings[0].severity == "HIGH"
+
+
 def test_scanner_returns_empty_list_for_compliant_resources():
     bucket = CloudResource(
         id="bucket-002",

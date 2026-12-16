@@ -12,9 +12,12 @@ FIXTURE_PATH = Path(__file__).parent / "fixtures" / "resources.json"
 def test_loader_reads_resources_from_json():
     resources = load_resources(FIXTURE_PATH)
 
-    assert len(resources) == 3
+    assert len(resources) == 4
 
     assert all(isinstance(resource, CloudResource) for resource in resources)
+
+    resource_ids = {resource.id for resource in resources}
+    assert "bucket-003" in resource_ids
 
 
 def test_loader_reads_resource_properties():
@@ -26,6 +29,27 @@ def test_loader_reads_resource_properties():
     assert bucket.resource_type == "storage_bucket"
     assert bucket.properties["public_access"] is True
     assert bucket.properties["encryption"] is False
+
+
+def test_loader_reads_public_acl_properties():
+    resources = load_resources(FIXTURE_PATH)
+
+    bucket = next(resource for resource in resources if resource.id == "bucket-003")
+
+    assert bucket.properties["public_acl"] is True
+    assert bucket.properties["public_acl_details"] == [
+        {
+            "grantee": "AllUsers",
+            "permission": "READ",
+        }
+    ]
+
+    assert bucket.properties["block_public_access"] == {
+        "BlockPublicAcls": False,
+        "IgnorePublicAcls": False,
+        "BlockPublicPolicy": False,
+        "RestrictPublicBuckets": False,
+    }
 
 
 def test_loader_handles_empty_resource_list(tmp_path):

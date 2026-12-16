@@ -1,4 +1,7 @@
 import json
+from unittest.mock import patch
+
+import pytest
 
 from cloudguard.cli import main
 
@@ -126,7 +129,6 @@ def test_cli_generates_json_and_html_reports(
     assert json_path.exists()
     assert html_path.exists()
 
-    # Verify the JSON report
     report = json.loads(json_path.read_text(encoding="utf-8"))
 
     assert report["resources_scanned"] == 1
@@ -134,7 +136,6 @@ def test_cli_generates_json_and_html_reports(
     assert report["total_risk_score"] == 10
     assert report["findings"][0]["risk_score"] == 10
 
-    # Verify the HTML report
     html_report = html_path.read_text(encoding="utf-8")
 
     assert "CloudGuard Security Report" in html_report
@@ -142,6 +143,141 @@ def test_cli_generates_json_and_html_reports(
     assert "STORAGE001" in html_report
     assert "<p>10</p>" in html_report
 
-    # Verify CLI confirmation messages
     assert "JSON report saved to:" in captured.out
     assert "HTML report saved to:" in captured.out
+
+
+def test_cli_scans_live_aws_resources(
+    tmp_path,
+    capsys,
+):
+    from cloudguard.models import CloudResource
+
+    resources = [
+        CloudResource(
+            id="arn:aws:s3:::test-bucket",
+            provider="aws",
+            resource_type="storage_bucket",
+            name="test-bucket",
+            region="af-south-1",
+            properties={
+                "public_access": False,
+                "encryption": {
+                    "new_object_default": {
+                        "status": "enabled",
+                    },
+                    "existing_objects": {
+                        "status": "not_assessed",
+                    },
+                },
+                "tag_collection_status": "available",
+            },
+            tags={
+                "Environment": "production",
+            },
+        )
+    ]
+
+    json_path = tmp_path / "reports" / "aws-report.json"
+    html_path = tmp_path / "reports" / "aws-report.html"
+
+    with patch(
+        "cloudguard.cli._collect_aws_resources",
+        return_value=resources,
+    ) as collector:
+        exit_code = main(
+            [
+                "scan",
+                "--provider",
+                "aws",
+                "--output",
+                str(json_path),
+                "--html",
+                str(html_path),
+            ]
+        )
+
+    captured = capsys.readouterr()
+
+    collector.assert_called_once_with()
+
+    assert exit_code == 0
+    assert "Resources scanned: 1" in captured.out
+    assert json_path.exists()
+    assert html_path.exists()
+
+
+def test_cli_handles_aws_collection_failure(capsys):
+    with patch(
+        "cloudguard.cli._collect_aws_resources",
+        side_effect=RuntimeError("Unable to locate AWS credentials."),
+    ):
+        exit_code = main(["scan", "--provider", "aws"])
+
+    captured = capsys.readouterr()
+
+    assert exit_code == 2
+    assert "CloudGuard error:" in captured.err
+    assert "Unable to locate AWS credentials." in captured.err
+
+
+def test_cli_requires_a_resource_source():
+    with pytest.raises(SystemExit) as exc_info:
+        main(["scan"])
+
+    assert exc_info.value.code == 2
+
+
+def test_cli_rejects_multiple_resource_sources():
+    with pytest.raises(SystemExit) as exc_info:
+        main(
+            [
+                "scan",
+                "resources.json",
+                "--provider",
+                "aws",
+            ]
+        )
+
+    assert exc_info.value.code == 2
+
+
+def test_cli_handles_aws_client_error(capsys):
+    from botocore.exceptions import ClientError
+
+    with patch("cloudguard.collectors.aws.AWSCollector") as collector:
+        collector.return_value.collect.side_effect = ClientError(
+            {
+                "Error": {
+                    "Code": "AccessDenied",
+                    "Message": "Access denied",
+                }
+            },
+            "ListBuckets",
+        )
+
+        exit_code = main(["scan", "--provider", "aws"])
+
+    captured = capsys.readouterr()
+
+    assert exit_code == 2
+    assert "CloudGuard error:" in captured.err
+    assert "AWS collection failed:" in captured.err
+    assert "AccessDenied" in captured.err
+
+
+def test_cli_handles_aws_connection_error(capsys):
+    from botocore.exceptions import EndpointConnectionError
+
+    with patch("cloudguard.collectors.aws.AWSCollector") as collector:
+        collector.return_value.collect.side_effect = EndpointConnectionError(
+            endpoint_url="https://s3.amazonaws.com"
+        )
+
+        exit_code = main(["scan", "--provider", "aws"])
+
+    captured = capsys.readouterr()
+
+    assert exit_code == 2
+    assert "CloudGuard error:" in captured.err
+    assert "AWS collection failed:" in captured.err

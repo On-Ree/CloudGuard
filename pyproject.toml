@@ -18,6 +18,10 @@ dev = [
     "ruff"
 ]
 
+aws = [
+    "boto3"
+]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
