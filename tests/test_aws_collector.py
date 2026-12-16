@@ -1,6 +1,6 @@
 from unittest.mock import Mock
 
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
 
 from cloudguard.collectors.aws import AWSCollector
 
@@ -685,3 +685,95 @@ def test_collect_records_unknown_region_when_fallback_has_no_region():
     assert len(resources) == 1
     assert resources[0].region == "unknown"
     assert resources[0].properties["region_collection_status"] == "unavailable"
+
+
+def test_public_access_returns_none_when_connection_fails():
+    s3_client = Mock()
+    s3_client.get_bucket_policy_status.side_effect = EndpointConnectionError(
+        endpoint_url="https://s3.amazonaws.com"
+    )
+
+    collector = AWSCollector(s3_client=s3_client)
+
+    assert collector._get_public_access("company-backups") is None
+
+
+def test_public_acl_returns_none_when_connection_fails():
+    s3_client = Mock()
+    s3_client.get_bucket_acl.side_effect = EndpointConnectionError(
+        endpoint_url="https://s3.amazonaws.com"
+    )
+
+    collector = AWSCollector(s3_client=s3_client)
+
+    assert collector._get_public_acl_details("company-backups") is None
+
+
+def test_block_public_access_returns_none_when_connection_fails():
+    s3_client = Mock()
+    s3_client.get_public_access_block.side_effect = EndpointConnectionError(
+        endpoint_url="https://s3.amazonaws.com"
+    )
+
+    collector = AWSCollector(s3_client=s3_client)
+
+    assert collector._get_block_public_access("company-backups") is None
+
+
+def test_encryption_preserves_service_guarantee_when_connection_fails():
+    s3_client = Mock()
+    s3_client.get_bucket_encryption.side_effect = EndpointConnectionError(
+        endpoint_url="https://s3.amazonaws.com"
+    )
+
+    collector = AWSCollector(s3_client=s3_client)
+
+    result = collector._get_encryption("company-backups")
+
+    assert result == {
+        "new_object_default": {
+            "status": "enabled",
+            "configuration_status": "unavailable",
+            "source": "aws_s3_service_guarantee",
+            "rules": [],
+        },
+        "existing_objects": {
+            "status": "not_assessed",
+        },
+    }
+
+
+def test_bucket_tags_return_none_when_connection_fails():
+    s3_client = Mock()
+    s3_client.get_bucket_tagging.side_effect = EndpointConnectionError(
+        endpoint_url="https://s3.amazonaws.com"
+    )
+
+    collector = AWSCollector(s3_client=s3_client)
+
+    assert collector._get_bucket_tags("company-backups") is None
+
+
+def test_bucket_region_returns_none_when_connection_fails():
+    s3_client = Mock()
+    s3_client.head_bucket.side_effect = EndpointConnectionError(
+        endpoint_url="https://s3.amazonaws.com"
+    )
+
+    collector = AWSCollector(s3_client=s3_client)
+
+    assert collector._get_bucket_region("company-backups") is None
+
+
+def test_public_access_returns_none_when_request_times_out():
+    s3_client = Mock()
+
+    s3_client.get_bucket_policy_status.side_effect = ReadTimeoutError(
+        endpoint_url="https://s3.amazonaws.com"
+    )
+
+    collector = AWSCollector(s3_client=s3_client)
+
+    result = collector._get_public_access("company-backups")
+
+    assert result is None

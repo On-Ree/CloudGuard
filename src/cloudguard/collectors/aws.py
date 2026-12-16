@@ -1,4 +1,11 @@
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import (
+    BotoCoreError,
+    ClientError,
+    HTTPClientError,
+)
+from botocore.exceptions import (
+    ConnectionError as BotocoreConnectionError,
+)
 
 from cloudguard.collectors.base import BaseCollector
 from cloudguard.models import CloudResource
@@ -146,6 +153,9 @@ class AWSCollector(BaseCollector):
             # S3 may return the bucket region even when access is denied.
             response = error.response
 
+        except (BotocoreConnectionError, HTTPClientError):
+            return None
+
         metadata = response.get("ResponseMetadata", {})
         headers = metadata.get("HTTPHeaders", {})
 
@@ -177,6 +187,9 @@ class AWSCollector(BaseCollector):
                 return None
 
             raise
+
+        except (BotocoreConnectionError, HTTPClientError):
+            return None
 
     def _get_public_acl_details(
         self,
@@ -216,6 +229,9 @@ class AWSCollector(BaseCollector):
                 return None
 
             raise
+
+        except (BotocoreConnectionError, HTTPClientError):
+            return None
 
     def _get_public_acl(self, bucket_name: str) -> bool | None:
         """Check whether the bucket ACL grants broad access."""
@@ -265,6 +281,9 @@ class AWSCollector(BaseCollector):
 
             raise
 
+        except (BotocoreConnectionError, HTTPClientError):
+            return None
+
     def _get_encryption(self, bucket_name: str) -> dict[str, object]:
         """Collect default-encryption evidence for new S3 object uploads."""
 
@@ -305,6 +324,17 @@ class AWSCollector(BaseCollector):
                 }
 
             raise
+
+        except (BotocoreConnectionError, HTTPClientError):
+            return {
+                "new_object_default": {
+                    "status": "enabled",
+                    "configuration_status": "unavailable",
+                    "source": "aws_s3_service_guarantee",
+                    "rules": [],
+                },
+                "existing_objects": existing_objects,
+            }
 
         configuration = response.get("ServerSideEncryptionConfiguration")
 
@@ -391,6 +421,9 @@ class AWSCollector(BaseCollector):
                 return None
 
             raise
+
+        except (BotocoreConnectionError, HTTPClientError):
+            return None
 
     def collect(self) -> list[CloudResource]:
         """Collect S3 buckets and their security configurations."""
