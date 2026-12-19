@@ -3,7 +3,11 @@ from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
 
-from cloudguard.models import Finding
+from cloudguard.models import (
+    AssessmentStatus,
+    Finding,
+    RuleAssessment,
+)
 from cloudguard.risk import (
     calculate_finding_risk,
     calculate_total_risk,
@@ -14,6 +18,7 @@ def generate_html_report(
     findings: list[Finding],
     resources_scanned: int,
     output_path: str | Path,
+    assessments: list[RuleAssessment] | None = None,
 ) -> Path:
     """Generate and save an HTML security scan report."""
 
@@ -29,10 +34,23 @@ def generate_html_report(
     if not all(isinstance(finding, Finding) for finding in findings):
         raise TypeError("Every item in findings must be a Finding.")
 
+    if assessments is not None:
+        if not isinstance(assessments, list):
+            raise TypeError("assessments must be a list or None.")
+
+        if not all(
+            isinstance(assessment, RuleAssessment) for assessment in assessments
+        ):
+            raise TypeError("Every item in assessments must be a RuleAssessment.")
+
+        if not all(
+            isinstance(assessment.status, AssessmentStatus)
+            for assessment in assessments
+        ):
+            raise TypeError("Every assessment must have a valid AssessmentStatus.")
+
     severity_counts = Counter(finding.severity for finding in findings)
-
     total_risk_score = calculate_total_risk(findings)
-
     timestamp = datetime.now(timezone.utc).isoformat()
 
     severity_cards = ""
@@ -69,10 +87,166 @@ def generate_html_report(
         """
 
     if not findings:
-        findings_rows = """
+        if assessments is None:
+            empty_findings_message = (
+                "No findings were supplied. Assessment coverage is unavailable."
+            )
+        else:
+            failed_checks = sum(
+                assessment.status == AssessmentStatus.FAIL for assessment in assessments
+            )
+            unassessed_checks = sum(
+                assessment.status == AssessmentStatus.NOT_ASSESSED
+                for assessment in assessments
+            )
+
+            if failed_checks:
+                empty_findings_message = (
+                    "Assessment records contain failed checks, "
+                    "but no corresponding findings were supplied. "
+                    "Review the assessment records."
+                )
+            elif unassessed_checks:
+                empty_findings_message = (
+                    "No findings were detected among completed checks. "
+                    "Some checks were not assessed."
+                )
+            elif not assessments:
+                empty_findings_message = "No assessment records were generated."
+            else:
+                empty_findings_message = (
+                    "No misconfigurations detected in completed assessments."
+                )
+
+        findings_rows = f"""
         <tr>
-            <td colspan="7">No misconfigurations detected.</td>
+            <td colspan="7">{escape(empty_findings_message)}</td>
         </tr>
+        """
+
+    assessment_section = ""
+
+    if assessments is None:
+        assessment_section = """
+        <section class="assessment-container">
+            <h2>Assessment Coverage</h2>
+
+            <p class="coverage-warning">
+                Assessment coverage is unavailable because it was not supplied.
+                A report without findings must not be interpreted as
+                a fully completed assessment.
+            </p>
+        </section>
+        """
+    else:
+        assessment_counts = Counter(
+            assessment.status.value for assessment in assessments
+        )
+
+        pass_count = assessment_counts.get("PASS", 0)
+        fail_count = assessment_counts.get("FAIL", 0)
+        not_assessed_count = assessment_counts.get("NOT_ASSESSED", 0)
+
+        assessment_cards = f"""
+        <div class="coverage-card pass">
+            <h3>PASS</h3>
+            <p>{pass_count}</p>
+        </div>
+
+        <div class="coverage-card fail">
+            <h3>FAIL</h3>
+            <p>{fail_count}</p>
+        </div>
+
+        <div class="coverage-card not-assessed">
+            <h3>NOT ASSESSED</h3>
+            <p>{not_assessed_count}</p>
+        </div>
+        """
+
+        if not_assessed_count:
+            coverage_message = (
+                "Some security checks could not be completed. "
+                "Review the reasons in the assessment records."
+            )
+            coverage_class = "coverage-warning"
+
+        elif not assessments:
+            coverage_message = (
+                "No assessment records were generated. Coverage cannot be established."
+            )
+            coverage_class = "coverage-warning"
+
+        else:
+            coverage_message = (
+                "All generated assessments had sufficient evidence. "
+                "Review individual findings for detected issues."
+            )
+            coverage_class = "coverage-success"
+
+        assessment_rows = ""
+
+        for assessment in assessments:
+            status = assessment.status.value
+
+            reason = escape(assessment.reason) if assessment.reason is not None else "—"
+
+            assessment_rows += f"""
+            <tr>
+                <td>{escape(assessment.rule_id)}</td>
+                <td>{escape(assessment.resource_id)}</td>
+                <td>
+                    <span class="assessment-status {status.lower().replace("_", "-")}">
+                        {escape(status)}
+                    </span>
+                </td>
+                <td>{reason}</td>
+            </tr>
+            """
+
+        if not assessments:
+            assessment_rows = """
+            <tr>
+                <td colspan="4">No assessment records available.</td>
+            </tr>
+            """
+
+        assessment_section = f"""
+        <section class="assessment-container">
+            <h2>Assessment Coverage</h2>
+
+            <div class="coverage-overview">
+                <div class="coverage-card">
+                    <h3>Total Assessments</h3>
+                    <p>{len(assessments)}</p>
+                </div>
+
+                {assessment_cards}
+            </div>
+
+            <p class="{coverage_class}">
+                {escape(coverage_message)}
+            </p>
+
+            <div class="table-container">
+                <h3>Individual Assessment Results</h3>
+
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Rule ID</th>
+                            <th>Resource ID</th>
+                            <th>Status</th>
+                            <th>Reason</th>
+                        </tr>
+                    </thead>
+
+                    <tbody>
+                        {assessment_rows}
+                    </tbody>
+                </table>
+            </div>
+        </section>
         """
 
     html_content = f"""
@@ -134,7 +308,8 @@ def generate_html_report(
                 border-left: 5px solid #64748b;
             }}
 
-            .card p {{
+            .card p,
+            .coverage-card p {{
                 font-size: 28px;
                 font-weight: bold;
             }}
@@ -143,6 +318,77 @@ def generate_html_report(
             .high {{ border-color: #ea580c; }}
             .medium {{ border-color: #ca8a04; }}
             .low {{ border-color: #16a34a; }}
+
+            .assessment-container {{
+                margin-top: 30px;
+                margin-bottom: 30px;
+            }}
+
+            .coverage-overview {{
+                display: grid;
+                grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+                gap: 15px;
+                margin-bottom: 20px;
+            }}
+
+            .coverage-card {{
+                background: white;
+                padding: 18px;
+                border-radius: 8px;
+                border-left: 5px solid #64748b;
+            }}
+
+            .coverage-card p {{
+                margin-bottom: 0;
+            }}
+
+            .coverage-card.pass {{
+                border-color: #16a34a;
+            }}
+
+            .coverage-card.fail {{
+                border-color: #dc2626;
+            }}
+
+            .coverage-card.not-assessed {{
+                border-color: #ca8a04;
+            }}
+
+            .coverage-warning {{
+                background: #fef3c7;
+                color: #92400e;
+                padding: 14px;
+                border-radius: 6px;
+            }}
+
+            .coverage-success {{
+                background: #dcfce7;
+                color: #166534;
+                padding: 14px;
+                border-radius: 6px;
+            }}
+
+            .assessment-status {{
+                padding: 5px 9px;
+                border-radius: 5px;
+                font-weight: bold;
+                font-size: 12px;
+            }}
+
+            .assessment-status.pass {{
+                background: #dcfce7;
+                color: #166534;
+            }}
+
+            .assessment-status.fail {{
+                background: #fee2e2;
+                color: #991b1b;
+            }}
+
+            .assessment-status.not-assessed {{
+                background: #fef3c7;
+                color: #92400e;
+            }}
 
             .table-container {{
                 background: white;
@@ -233,6 +479,8 @@ def generate_html_report(
             <section class="cards">
                 {severity_cards}
             </section>
+
+            {assessment_section}
 
             <section class="table-container">
                 <h2>Security Findings</h2>

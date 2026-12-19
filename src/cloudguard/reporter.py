@@ -3,7 +3,11 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-from cloudguard.models import Finding
+from cloudguard.models import (
+    AssessmentStatus,
+    Finding,
+    RuleAssessment,
+)
 from cloudguard.risk import (
     calculate_finding_risk,
     calculate_total_risk,
@@ -14,6 +18,7 @@ def generate_json_report(
     findings: list[Finding],
     resources_scanned: int,
     output_path: str | Path,
+    assessments: list[RuleAssessment] | None = None,
 ) -> Path:
     """Generate and save a JSON security scan report."""
 
@@ -29,7 +34,43 @@ def generate_json_report(
     if not all(isinstance(finding, Finding) for finding in findings):
         raise TypeError("Every item in findings must be a Finding.")
 
+    if assessments is not None:
+        if not isinstance(assessments, list):
+            raise TypeError("assessments must be a list or None.")
+
+        if not all(
+            isinstance(assessment, RuleAssessment) for assessment in assessments
+        ):
+            raise TypeError("Every item in assessments must be a RuleAssessment.")
+
     severity_counts = Counter(finding.severity for finding in findings)
+
+    assessment_summary = None
+    assessment_records = []
+
+    if assessments is not None:
+        assessment_counts = Counter(
+            assessment.status.value for assessment in assessments
+        )
+
+        assessment_summary = {
+            "total": len(assessments),
+            "PASS": assessment_counts.get(AssessmentStatus.PASS.value, 0),
+            "FAIL": assessment_counts.get(AssessmentStatus.FAIL.value, 0),
+            "NOT_ASSESSED": assessment_counts.get(
+                AssessmentStatus.NOT_ASSESSED.value, 0
+            ),
+        }
+
+        assessment_records = [
+            {
+                "rule_id": assessment.rule_id,
+                "resource_id": assessment.resource_id,
+                "status": assessment.status.value,
+                "reason": assessment.reason,
+            }
+            for assessment in assessments
+        ]
 
     report = {
         "scan_timestamp": datetime.now(timezone.utc).isoformat(),
@@ -41,6 +82,11 @@ def generate_json_report(
             "HIGH": severity_counts.get("HIGH", 0),
             "MEDIUM": severity_counts.get("MEDIUM", 0),
             "LOW": severity_counts.get("LOW", 0),
+        },
+        "assessment_coverage": {
+            "available": assessments is not None,
+            "summary": assessment_summary,
+            "assessments": assessment_records,
         },
         "findings": [
             {

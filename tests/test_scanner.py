@@ -1,7 +1,32 @@
 import pytest
 
-from cloudguard.models import CloudResource
-from cloudguard.scanner import scan_resources
+from cloudguard.models import AssessmentStatus, CloudResource
+from cloudguard.scanner import scan_resources, scan_resources_detailed
+
+
+def create_detailed_resource(resource_type, properties, tags=None):
+    """Create a resource for detailed scanner tests."""
+
+    return CloudResource(
+        id="test-resource-001",
+        provider="aws",
+        resource_type=resource_type,
+        name="assessment-test-resource",
+        region="af-south-1",
+        properties=properties,
+        tags=tags or {},
+    )
+
+
+def get_assessment(result, rule_id):
+    """Retrieve an assessment by its rule ID."""
+
+    return next(
+        assessment for assessment in result.assessments if assessment.rule_id == rule_id
+    )
+
+
+# EXISTING SCANNER TESTS
 
 
 def test_scanner_collects_findings_from_multiple_resources():
@@ -110,3 +135,188 @@ def test_scanner_rejects_non_list_input():
 def test_scanner_rejects_invalid_resource_objects():
     with pytest.raises(TypeError, match="CloudResource"):
         scan_resources(["not-a-resource"])
+
+
+# DETAILED ASSESSMENT TESTS
+
+
+def test_complete_storage_evidence_produces_pass_assessments():
+    bucket = create_detailed_resource(
+        "storage_bucket",
+        {
+            "public_access": False,
+            "encryption": True,
+            "tag_collection_status": "available",
+            "public_acl_details": [],
+        },
+        tags={"Environment": "testing"},
+    )
+
+    result = scan_resources_detailed([bucket])
+
+    assert result.findings == []
+    assert len(result.assessments) == 4
+
+    assert all(
+        assessment.status == AssessmentStatus.PASS for assessment in result.assessments
+    )
+
+
+def test_unavailable_storage_evidence_produces_not_assessed():
+    bucket = create_detailed_resource(
+        "storage_bucket",
+        {
+            "public_access": None,
+            "encryption": {
+                "new_object_default": {
+                    "status": "not_assessed",
+                }
+            },
+            "tag_collection_status": "unavailable",
+            "public_acl_details": None,
+        },
+    )
+
+    result = scan_resources_detailed([bucket])
+
+    assert result.findings == []
+    assert len(result.assessments) == 4
+
+    assert all(
+        assessment.status == AssessmentStatus.NOT_ASSESSED
+        for assessment in result.assessments
+    )
+
+    assert all(assessment.reason for assessment in result.assessments)
+
+
+def test_public_database_produces_fail_assessment():
+    database = create_detailed_resource(
+        "database",
+        {"public_access": True},
+    )
+
+    result = scan_resources_detailed([database])
+
+    assert len(result.findings) == 1
+    assert result.findings[0].rule_id == "DB001"
+
+    assessment = get_assessment(result, "DB001")
+
+    assert assessment.status == AssessmentStatus.FAIL
+
+
+def test_missing_database_evidence_produces_not_assessed():
+    database = create_detailed_resource(
+        "database",
+        {},
+    )
+
+    result = scan_resources_detailed([database])
+
+    assessment = get_assessment(result, "DB001")
+
+    assert assessment.status == AssessmentStatus.NOT_ASSESSED
+    assert assessment.reason is not None
+
+
+def test_missing_iam_policy_evidence_produces_not_assessed():
+    policy = create_detailed_resource(
+        "iam_policy",
+        {"actions": ["s3:GetObject"]},
+    )
+
+    result = scan_resources_detailed([policy])
+
+    assert len(result.assessments) == 2
+
+    assert all(
+        assessment.status == AssessmentStatus.NOT_ASSESSED
+        for assessment in result.assessments
+    )
+
+
+def test_missing_network_rules_produce_not_assessed():
+    security_group = create_detailed_resource(
+        "security_group",
+        {},
+    )
+
+    result = scan_resources_detailed([security_group])
+
+    assert len(result.assessments) == 2
+
+    assert all(
+        assessment.status == AssessmentStatus.NOT_ASSESSED
+        for assessment in result.assessments
+    )
+
+
+def test_empty_network_rules_produce_pass_assessments():
+    security_group = create_detailed_resource(
+        "security_group",
+        {"inbound_rules": []},
+    )
+
+    result = scan_resources_detailed([security_group])
+
+    assert result.findings == []
+
+    assert all(
+        assessment.status == AssessmentStatus.PASS for assessment in result.assessments
+    )
+
+
+def test_missing_audit_logging_evidence_produces_not_assessed():
+    logging_resource = create_detailed_resource(
+        "audit_logging",
+        {},
+    )
+
+    result = scan_resources_detailed([logging_resource])
+
+    assessment = get_assessment(result, "LOG001")
+
+    assert assessment.status == AssessmentStatus.NOT_ASSESSED
+    assert assessment.reason is not None
+
+
+def test_original_scanner_interface_still_returns_findings():
+    database = create_detailed_resource(
+        "database",
+        {"public_access": True},
+    )
+
+    findings = scan_resources([database])
+
+    assert isinstance(findings, list)
+    assert len(findings) == 1
+    assert findings[0].rule_id == "DB001"
+
+
+def test_detected_network_exposure_remains_fail_with_incomplete_evidence():
+    security_group = create_detailed_resource(
+        "security_group",
+        {
+            "inbound_rules": [
+                "malformed-rule",
+                {
+                    "source": "0.0.0.0/0",
+                    "port": 22,
+                },
+            ],
+        },
+    )
+
+    result = scan_resources_detailed([security_group])
+
+    for rule_id in ("NET001", "NET002"):
+        assessment = get_assessment(result, rule_id)
+
+        assert assessment.status == AssessmentStatus.FAIL
+        assert assessment.reason is not None
+
+    assert {finding.rule_id for finding in result.findings} == {
+        "NET001",
+        "NET002",
+    }
