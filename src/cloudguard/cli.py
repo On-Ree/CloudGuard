@@ -5,8 +5,9 @@ from pathlib import Path
 
 from cloudguard.html_reporter import generate_html_report
 from cloudguard.loader import load_resources
+from cloudguard.models import AssessmentStatus, ScanResult
 from cloudguard.reporter import generate_json_report
-from cloudguard.scanner import scan_resources
+from cloudguard.scanner import scan_resources_detailed
 
 
 def _collect_aws_resources():
@@ -33,9 +34,12 @@ def _collect_aws_resources():
 
 def _display_results(
     resources_count: int,
-    findings,
+    scan_result: ScanResult,
 ) -> None:
-    """Display the security scan results."""
+    """Display findings and assessment coverage."""
+
+    findings = scan_result.findings
+    assessments = scan_result.assessments
 
     print("\n===================================")
     print("       CLOUDGUARD SECURITY SCAN")
@@ -44,8 +48,60 @@ def _display_results(
     print(f"\nResources scanned: {resources_count}")
     print(f"Findings detected: {len(findings)}")
 
+    # Display assessment coverage.
+    print("\nASSESSMENT COVERAGE")
+    print("-----------------------------------")
+
+    assessment_counts = Counter(assessment.status.value for assessment in assessments)
+
+    pass_count = assessment_counts.get(AssessmentStatus.PASS.value, 0)
+    fail_count = assessment_counts.get(AssessmentStatus.FAIL.value, 0)
+    not_assessed_count = assessment_counts.get(
+        AssessmentStatus.NOT_ASSESSED.value,
+        0,
+    )
+
+    print(f"Total assessments: {len(assessments)}")
+    print(f"PASS: {pass_count}")
+    print(f"FAIL: {fail_count}")
+    print(f"NOT ASSESSED: {not_assessed_count}")
+
+    if not assessments:
+        print(
+            "\nAssessment coverage unavailable: no assessment records were generated."
+        )
+
+    elif not_assessed_count:
+        print("\nWARNING: Some security checks could not be completed.")
+
+        print("\nINCOMPLETE ASSESSMENTS")
+        print("-----------------------------------")
+
+        for assessment in assessments:
+            if assessment.status == AssessmentStatus.NOT_ASSESSED:
+                print(f"\nRule ID: {assessment.rule_id}")
+                print(f"Resource ID: {assessment.resource_id}")
+                print(f"Reason: {assessment.reason or 'No reason provided.'}")
+
+    else:
+        print("\nAll generated assessments had sufficient evidence.")
+
+    # Display security findings.
     if not findings:
-        print("\nNo misconfigurations detected.")
+        print("")
+
+        if not assessments:
+            print("No misconfigurations detected. Assessment coverage is unavailable.")
+
+        elif not_assessed_count:
+            print(
+                "No misconfigurations detected among completed checks. "
+                "Some checks were not assessed."
+            )
+
+        else:
+            print("No misconfigurations detected in completed assessments.")
+
     else:
         print("\nSECURITY FINDINGS")
         print("-----------------------------------")
@@ -132,20 +188,22 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 resources = load_resources(args.file)
 
-            findings = scan_resources(resources)
+            scan_result = scan_resources_detailed(resources)
 
             if args.output:
                 json_path = generate_json_report(
-                    findings=findings,
+                    findings=scan_result.findings,
                     resources_scanned=len(resources),
                     output_path=args.output,
+                    assessments=scan_result.assessments,
                 )
 
             if args.html:
                 html_path = generate_html_report(
-                    findings=findings,
+                    findings=scan_result.findings,
                     resources_scanned=len(resources),
                     output_path=args.html,
+                    assessments=scan_result.assessments,
                 )
 
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
@@ -155,7 +213,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
 
-        _display_results(len(resources), findings)
+        _display_results(len(resources), scan_result)
 
         if args.output:
             print(f"\nJSON report saved to: {json_path}")
