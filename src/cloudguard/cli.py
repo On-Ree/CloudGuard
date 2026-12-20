@@ -32,6 +32,34 @@ def _collect_aws_resources():
         raise RuntimeError(f"AWS collection failed: {exc}") from exc
 
 
+def _collect_azure_resources(subscription_id: str):
+    """Collect live Azure storage accounts using the Azure collector."""
+
+    try:
+        from azure.core.exceptions import AzureError
+
+        from cloudguard.collectors.azure import AzureCollector
+
+    except ImportError as exc:
+        raise RuntimeError(
+            "Azure scanning requires the optional dependencies. "
+            'Install them with: pip install -e ".[azure]"'
+        ) from exc
+
+    try:
+        collector = AzureCollector(subscription_id=subscription_id)
+        return collector.collect()
+
+    except ImportError as exc:
+        raise RuntimeError(
+            "Azure scanning requires the optional dependencies. "
+            'Install them with: pip install -e ".[azure]"'
+        ) from exc
+
+    except AzureError as exc:
+        raise RuntimeError(f"Azure collection failed: {exc}") from exc
+
+
 def _display_results(
     resources_count: int,
     scan_result: ScanResult,
@@ -48,7 +76,6 @@ def _display_results(
     print(f"\nResources scanned: {resources_count}")
     print(f"Findings detected: {len(findings)}")
 
-    # Display assessment coverage.
     print("\nASSESSMENT COVERAGE")
     print("-----------------------------------")
 
@@ -86,7 +113,6 @@ def _display_results(
     else:
         print("\nAll generated assessments had sufficient evidence.")
 
-    # Display security findings.
     if not findings:
         print("")
 
@@ -157,8 +183,13 @@ def main(argv: list[str] | None = None) -> int:
 
     scan_parser.add_argument(
         "--provider",
-        choices=("aws",),
-        help="Cloud provider for live scanning. Currently supported: aws.",
+        choices=("aws", "azure"),
+        help="Cloud provider for live scanning.",
+    )
+
+    scan_parser.add_argument(
+        "--subscription-id",
+        help="Azure subscription ID. Required when using --provider azure.",
     )
 
     scan_parser.add_argument(
@@ -175,55 +206,62 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
-    if args.command == "scan":
-        if args.file is None and args.provider is None:
-            scan_parser.error("provide a JSON file or specify --provider aws.")
+    if args.file is None and args.provider is None:
+        scan_parser.error("provide a JSON file or specify --provider.")
 
-        if args.file is not None and args.provider is not None:
-            scan_parser.error("choose either a JSON file or --provider aws, not both.")
+    if args.file is not None and args.provider is not None:
+        scan_parser.error("choose either a JSON file or --provider, not both.")
 
-        try:
-            if args.provider == "aws":
-                resources = _collect_aws_resources()
-            else:
-                resources = load_resources(args.file)
+    if args.provider == "azure" and not args.subscription_id:
+        scan_parser.error("--subscription-id is required when using --provider azure.")
 
-            scan_result = scan_resources_detailed(resources)
+    if args.provider != "azure" and args.subscription_id is not None:
+        scan_parser.error("--subscription-id can only be used with --provider azure.")
 
-            if args.output:
-                json_path = generate_json_report(
-                    findings=scan_result.findings,
-                    resources_scanned=len(resources),
-                    output_path=args.output,
-                    assessments=scan_result.assessments,
-                )
+    try:
+        if args.provider == "aws":
+            resources = _collect_aws_resources()
 
-            if args.html:
-                html_path = generate_html_report(
-                    findings=scan_result.findings,
-                    resources_scanned=len(resources),
-                    output_path=args.html,
-                    assessments=scan_result.assessments,
-                )
+        elif args.provider == "azure":
+            resources = _collect_azure_resources(args.subscription_id)
 
-        except (OSError, ValueError, TypeError, RuntimeError) as exc:
-            print(
-                f"CloudGuard error: {exc}",
-                file=sys.stderr,
-            )
-            return 2
+        else:
+            resources = load_resources(args.file)
 
-        _display_results(len(resources), scan_result)
+        scan_result = scan_resources_detailed(resources)
 
         if args.output:
-            print(f"\nJSON report saved to: {json_path}")
+            json_path = generate_json_report(
+                findings=scan_result.findings,
+                resources_scanned=len(resources),
+                output_path=args.output,
+                assessments=scan_result.assessments,
+            )
 
         if args.html:
-            print(f"\nHTML report saved to: {html_path}")
+            html_path = generate_html_report(
+                findings=scan_result.findings,
+                resources_scanned=len(resources),
+                output_path=args.html,
+                assessments=scan_result.assessments,
+            )
 
-        return 0
+    except (OSError, ValueError, TypeError, RuntimeError) as exc:
+        print(
+            f"CloudGuard error: {exc}",
+            file=sys.stderr,
+        )
+        return 2
 
-    return 2
+    _display_results(len(resources), scan_result)
+
+    if args.output:
+        print(f"\nJSON report saved to: {json_path}")
+
+    if args.html:
+        print(f"\nHTML report saved to: {html_path}")
+
+    return 0
 
 
 if __name__ == "__main__":
