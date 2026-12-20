@@ -6,6 +6,7 @@ on:
     branches:
       - main
       - feature/cloud-integration
+      - feature/azure-integration
 
   pull_request:
     branches:
@@ -47,7 +48,7 @@ jobs:
         run: python -m pip install --upgrade pip
 
       - name: Install CloudGuard and development dependencies
-        run: python -m pip install -e ".[dev,aws]"
+        run: python -m pip install -e ".[dev,aws,azure]"
 
       - name: Run tests
         run: pytest -q

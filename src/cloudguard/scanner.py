@@ -9,6 +9,16 @@ from cloudguard.models import (
     RuleAssessment,
     ScanResult,
 )
+from cloudguard.rules.azure_storage import (
+    check_azure_https_evidence,
+    check_azure_https_only_disabled,
+    check_azure_network_evidence,
+    check_azure_public_blob_access,
+    check_azure_public_blob_evidence,
+    check_azure_tls_evidence,
+    check_azure_unrestricted_network_access,
+    check_azure_weak_tls,
+)
 from cloudguard.rules.database import check_public_database_access
 from cloudguard.rules.iam import (
     check_broad_iam_permissions,
@@ -67,11 +77,9 @@ def _check_storage_encryption_evidence(
 
     encryption = resource.properties.get("encryption")
 
-    # Support existing JSON fixtures.
     if type(encryption) is bool:
         return None
 
-    # Support structured AWS collector evidence.
     if isinstance(encryption, dict):
         new_object_default = encryption.get("new_object_default")
 
@@ -91,7 +99,6 @@ def _check_environment_tag_evidence(
     if not isinstance(resource.properties, dict):
         return "Tag collection evidence is unavailable."
 
-    # Preserve compatibility with existing JSON fixtures.
     collection_status = resource.properties.get(
         "tag_collection_status",
         "available",
@@ -236,6 +243,28 @@ _RULES_BY_RESOURCE_TYPE = {
             _check_acl_evidence,
         ),
     ),
+    "azure_storage_account": (
+        RuleDefinition(
+            "AZSTORAGE001",
+            check_azure_public_blob_access,
+            check_azure_public_blob_evidence,
+        ),
+        RuleDefinition(
+            "AZSTORAGE002",
+            check_azure_unrestricted_network_access,
+            check_azure_network_evidence,
+        ),
+        RuleDefinition(
+            "AZSTORAGE003",
+            check_azure_weak_tls,
+            check_azure_tls_evidence,
+        ),
+        RuleDefinition(
+            "AZSTORAGE004",
+            check_azure_https_only_disabled,
+            check_azure_https_evidence,
+        ),
+    ),
     "iam_policy": (
         RuleDefinition(
             "IAM001",
@@ -314,8 +343,6 @@ def scan_resources_detailed(
             finding = definition.check(resource)
             reason = definition.evidence_check(resource)
 
-            # A confirmed security finding always takes priority.
-            # Preserve any incomplete-evidence reason separately.
             if finding is not None:
                 status = AssessmentStatus.FAIL
             elif reason is not None:
