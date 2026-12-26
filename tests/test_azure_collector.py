@@ -246,7 +246,7 @@ def test_encryption_evidence_is_partial_when_key_source_is_missing():
         require_infrastructure_encryption=True,
         services=SimpleNamespace(
             blob=SimpleNamespace(enabled=True, key_type="Account"),
-            file=None,
+            file=SimpleNamespace(enabled=True, key_type="Account"),
             queue=None,
             table=None,
         ),
@@ -274,7 +274,7 @@ def test_encryption_evidence_is_partial_when_service_properties_are_missing():
         require_infrastructure_encryption=None,
         services=SimpleNamespace(
             blob=SimpleNamespace(enabled=None, key_type="Account"),
-            file=None,
+            file=SimpleNamespace(enabled=True, key_type="Account"),
             queue=None,
             table=None,
         ),
