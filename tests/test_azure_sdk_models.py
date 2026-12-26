@@ -31,6 +31,7 @@ def test_collector_normalizes_real_azure_sdk_encryption_models():
         name="cgstorage001",
         kind="StorageV2",
         location="eastus",
+        enable_https_traffic_only=True,
         encryption=models.Encryption(
             key_source="Microsoft.Storage",
             require_infrastructure_encryption=True,
@@ -60,6 +61,7 @@ def test_collector_normalizes_real_azure_sdk_encryption_models():
     encryption = resource.properties["encryption"]
 
     assert resource.properties["account_kind"] == "StorageV2"
+    assert resource.properties["supports_https_traffic_only"] is True
     assert encryption["key_source"] == "Microsoft.Storage"
     assert encryption["services"]["blob"]["enabled"] is True
     assert encryption["services"]["blob"]["key_type"] == "Account"
