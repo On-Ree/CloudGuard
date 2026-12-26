@@ -55,6 +55,7 @@ def create_storage_account(**overrides):
     account = {
         "id": STORAGE_ACCOUNT_ID,
         "name": "cgstorage001",
+        "kind": "StorageV2",
         "location": "eastus",
         "tags": {
             "Environment": "test",
@@ -106,6 +107,7 @@ def test_collect_normalizes_storage_account_configuration():
     }
 
     assert resource.properties == {
+        "account_kind": "StorageV2",
         "allow_blob_public_access": False,
         "public_network_access": "Disabled",
         "network_default_action": "Deny",
@@ -218,3 +220,346 @@ def test_collector_rejects_storage_account_without_name():
 
     with pytest.raises(ValueError, match="has no valid name"):
         collector.collect()
+
+
+def test_encryption_evidence_is_partial_when_key_source_is_missing():
+    """Missing key source must not be interpreted as disabled encryption."""
+
+    encryption = SimpleNamespace(
+        key_source=None,
+        require_infrastructure_encryption=True,
+        services=SimpleNamespace(
+            blob=SimpleNamespace(enabled=True, key_type="Account"),
+            file=None,
+            queue=None,
+            table=None,
+        ),
+    )
+
+    account = create_storage_account(encryption=encryption)
+
+    collector = AzureCollector(
+        subscription_id=SUBSCRIPTION_ID,
+        storage_client=FakeStorageClient([account]),
+    )
+
+    resource = collector.collect()[0]
+
+    assert resource.properties["encryption_collection_status"] == "partial"
+    assert resource.properties["encryption"]["key_source"] is None
+    assert resource.properties["encryption"]["services"]["blob"]["enabled"] is True
+
+
+def test_encryption_evidence_is_partial_when_service_properties_are_missing():
+    """Missing service properties must remain unknown."""
+
+    encryption = SimpleNamespace(
+        key_source="Microsoft.Storage",
+        require_infrastructure_encryption=None,
+        services=SimpleNamespace(
+            blob=SimpleNamespace(enabled=None, key_type="Account"),
+            file=None,
+            queue=None,
+            table=None,
+        ),
+    )
+
+    account = create_storage_account(encryption=encryption)
+
+    collector = AzureCollector(
+        subscription_id=SUBSCRIPTION_ID,
+        storage_client=FakeStorageClient([account]),
+    )
+
+    resource = collector.collect()[0]
+
+    assert resource.properties["encryption_collection_status"] == "partial"
+    assert resource.properties["encryption"]["services"]["blob"]["enabled"] is None
+    assert (
+        resource.properties["encryption"]["require_infrastructure_encryption"] is None
+    )
+
+
+def test_encryption_evidence_is_partial_when_services_object_is_missing():
+    """A missing services object must not be reported as complete evidence."""
+
+    encryption = SimpleNamespace(
+        key_source="Microsoft.Storage",
+        require_infrastructure_encryption=True,
+        services=None,
+    )
+
+    account = create_storage_account(encryption=encryption)
+
+    collector = AzureCollector(
+        subscription_id=SUBSCRIPTION_ID,
+        storage_client=FakeStorageClient([account]),
+    )
+
+    resource = collector.collect()[0]
+
+    assert resource.properties["encryption_collection_status"] == "partial"
+    assert resource.properties["encryption"]["services"] == {}
+
+
+def test_missing_optional_infrastructure_setting_does_not_invalidate_evidence():
+    """Infrastructure encryption is optional and its absence is not a failure."""
+
+    encryption = SimpleNamespace(
+        key_source="Microsoft.Storage",
+        require_infrastructure_encryption=None,
+        services=SimpleNamespace(
+            blob=SimpleNamespace(enabled=True, key_type="Account"),
+            file=SimpleNamespace(enabled=True, key_type="Account"),
+            queue=None,
+            table=None,
+        ),
+    )
+
+    account = create_storage_account(encryption=encryption)
+
+    collector = AzureCollector(
+        subscription_id=SUBSCRIPTION_ID,
+        storage_client=FakeStorageClient([account]),
+    )
+
+    resource = collector.collect()[0]
+
+    assert resource.properties["encryption_collection_status"] == "available"
+    assert (
+        resource.properties["encryption"]["require_infrastructure_encryption"] is None
+    )
+
+
+def test_encryption_evidence_is_partial_when_no_services_are_returned():
+    """An empty services object must not count as complete evidence."""
+
+    encryption = SimpleNamespace(
+        key_source="Microsoft.Storage",
+        require_infrastructure_encryption=True,
+        services=SimpleNamespace(
+            blob=None,
+            file=None,
+            queue=None,
+            table=None,
+        ),
+    )
+
+    account = create_storage_account(encryption=encryption)
+
+    collector = AzureCollector(
+        subscription_id=SUBSCRIPTION_ID,
+        storage_client=FakeStorageClient([account]),
+    )
+
+    resource = collector.collect()[0]
+
+    assert resource.properties["encryption_collection_status"] == "partial"
+    assert resource.properties["encryption"]["services"] == {}
+
+
+@pytest.mark.parametrize(
+    ("account_kind", "required_services"),
+    [
+        ("StorageV2", {"blob", "file"}),
+        ("Storage", {"blob", "file"}),
+        ("FileStorage", {"file"}),
+        ("BlockBlobStorage", {"blob"}),
+        ("BlobStorage", {"blob"}),
+    ],
+)
+def test_encryption_evidence_uses_account_kind_requirements(
+    account_kind,
+    required_services,
+):
+    """Only the services required by the account kind determine completeness."""
+
+    available_services = {
+        "blob": SimpleNamespace(enabled=True, key_type="Account"),
+        "file": SimpleNamespace(enabled=True, key_type="Account"),
+        "queue": None,
+        "table": None,
+    }
+
+    encryption = SimpleNamespace(
+        key_source="Microsoft.Storage",
+        require_infrastructure_encryption=None,
+        services=SimpleNamespace(**available_services),
+    )
+
+    account = create_storage_account(
+        kind=account_kind,
+        encryption=encryption,
+    )
+
+    collector = AzureCollector(
+        subscription_id=SUBSCRIPTION_ID,
+        storage_client=FakeStorageClient([account]),
+    )
+
+    resource = collector.collect()[0]
+
+    assert resource.properties["account_kind"] == account_kind
+    assert resource.properties["encryption_collection_status"] == "available"
+
+    assert required_services.issubset(resource.properties["encryption"]["services"])
+
+
+@pytest.mark.parametrize(
+    ("account_kind", "services"),
+    [
+        (
+            "StorageV2",
+            {
+                "blob": SimpleNamespace(enabled=True, key_type="Account"),
+                "file": None,
+                "queue": None,
+                "table": None,
+            },
+        ),
+        (
+            "Storage",
+            {
+                "blob": None,
+                "file": SimpleNamespace(enabled=True, key_type="Account"),
+                "queue": None,
+                "table": None,
+            },
+        ),
+        (
+            "FileStorage",
+            {
+                "blob": None,
+                "file": None,
+                "queue": None,
+                "table": None,
+            },
+        ),
+        (
+            "BlockBlobStorage",
+            {
+                "blob": None,
+                "file": None,
+                "queue": None,
+                "table": None,
+            },
+        ),
+        (
+            "BlobStorage",
+            {
+                "blob": None,
+                "file": SimpleNamespace(enabled=True, key_type="Account"),
+                "queue": None,
+                "table": None,
+            },
+        ),
+    ],
+)
+def test_encryption_evidence_is_partial_when_required_service_is_missing(
+    account_kind,
+    services,
+):
+    """A missing required service must not produce complete evidence."""
+
+    encryption = SimpleNamespace(
+        key_source="Microsoft.Storage",
+        require_infrastructure_encryption=True,
+        services=SimpleNamespace(**services),
+    )
+
+    account = create_storage_account(
+        kind=account_kind,
+        encryption=encryption,
+    )
+
+    collector = AzureCollector(
+        subscription_id=SUBSCRIPTION_ID,
+        storage_client=FakeStorageClient([account]),
+    )
+
+    resource = collector.collect()[0]
+
+    assert resource.properties["encryption_collection_status"] == "partial"
+
+
+@pytest.mark.parametrize("account_kind", [None, "", "UnknownStorageKind"])
+def test_encryption_evidence_is_partial_when_account_kind_is_unknown(
+    account_kind,
+):
+    """Unknown account kinds must not be assigned assumed service requirements."""
+
+    encryption = SimpleNamespace(
+        key_source="Microsoft.Storage",
+        require_infrastructure_encryption=True,
+        services=SimpleNamespace(
+            blob=SimpleNamespace(enabled=True, key_type="Account"),
+            file=SimpleNamespace(enabled=True, key_type="Account"),
+            queue=None,
+            table=None,
+        ),
+    )
+
+    account = create_storage_account(
+        kind=account_kind,
+        encryption=encryption,
+    )
+
+    collector = AzureCollector(
+        subscription_id=SUBSCRIPTION_ID,
+        storage_client=FakeStorageClient([account]),
+    )
+
+    resource = collector.collect()[0]
+
+    assert resource.properties["encryption_collection_status"] == "partial"
+
+
+@pytest.mark.parametrize(
+    "incomplete_service",
+    [
+        SimpleNamespace(enabled=None, key_type="Account"),
+        SimpleNamespace(enabled=True, key_type=None),
+        SimpleNamespace(enabled=None, key_type=None),
+    ],
+)
+def test_incomplete_optional_service_makes_encryption_evidence_partial(
+    incomplete_service,
+):
+    """Returned optional services must also contain complete evidence."""
+
+    encryption = SimpleNamespace(
+        key_source="Microsoft.Storage",
+        require_infrastructure_encryption=True,
+        services=SimpleNamespace(
+            blob=SimpleNamespace(enabled=True, key_type="Account"),
+            file=SimpleNamespace(enabled=True, key_type="Account"),
+            queue=incomplete_service,
+            table=None,
+        ),
+    )
+
+    account = create_storage_account(encryption=encryption)
+
+    collector = AzureCollector(
+        subscription_id=SUBSCRIPTION_ID,
+        storage_client=FakeStorageClient([account]),
+    )
+
+    resource = collector.collect()[0]
+
+    assert resource.properties["encryption_collection_status"] == "partial"
+
+
+def test_account_kind_matching_is_case_insensitive():
+    """String casing differences must not change required service assessment."""
+
+    account = create_storage_account(kind="storagev2")
+
+    collector = AzureCollector(
+        subscription_id=SUBSCRIPTION_ID,
+        storage_client=FakeStorageClient([account]),
+    )
+
+    resource = collector.collect()[0]
+
+    assert resource.properties["encryption_collection_status"] == "available"

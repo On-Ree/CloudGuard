@@ -1,6 +1,16 @@
 from cloudguard.collectors.base import BaseCollector
 from cloudguard.models import CloudResource
 
+ENCRYPTION_SERVICES = ("blob", "file", "queue", "table")
+
+REQUIRED_ENCRYPTION_SERVICES = {
+    "storagev2": frozenset({"blob", "file"}),
+    "storage": frozenset({"blob", "file"}),
+    "filestorage": frozenset({"file"}),
+    "blockblobstorage": frozenset({"blob"}),
+    "blobstorage": frozenset({"blob"}),
+}
+
 
 def _string_value(value: object) -> str | None:
     """Normalize an SDK string or string-backed enum value."""
@@ -22,33 +32,62 @@ def _boolean_value(value: object) -> bool | None:
     return value if type(value) is bool else None
 
 
-def _serialize_encryption(encryption: object) -> dict[str, object] | None:
-    """Extract selected storage encryption configuration without secrets."""
+def _serialize_encryption(
+    encryption: object,
+    account_kind: str | None,
+) -> tuple[dict[str, object] | None, str]:
+    """Extract encryption configuration and assess evidence completeness."""
 
     if encryption is None:
-        return None
+        return None, "unavailable"
+
+    key_source = _string_value(getattr(encryption, "key_source", None))
+    infrastructure_encryption = _boolean_value(
+        getattr(encryption, "require_infrastructure_encryption", None)
+    )
+
+    normalized_kind = account_kind.casefold() if account_kind else None
+    required_services = REQUIRED_ENCRYPTION_SERVICES.get(normalized_kind)
 
     services_object = getattr(encryption, "services", None)
     services: dict[str, dict[str, object | None]] = {}
 
-    for service_name in ("blob", "file", "queue", "table"):
+    service_evidence_complete = (
+        services_object is not None and required_services is not None
+    )
+
+    for service_name in ENCRYPTION_SERVICES:
         service = getattr(services_object, service_name, None)
 
         if service is None:
             continue
 
+        enabled = _boolean_value(getattr(service, "enabled", None))
+        key_type = _string_value(getattr(service, "key_type", None))
+
         services[service_name] = {
-            "enabled": _boolean_value(getattr(service, "enabled", None)),
-            "key_type": _string_value(getattr(service, "key_type", None)),
+            "enabled": enabled,
+            "key_type": key_type,
         }
 
-    return {
-        "key_source": _string_value(getattr(encryption, "key_source", None)),
-        "require_infrastructure_encryption": _boolean_value(
-            getattr(encryption, "require_infrastructure_encryption", None)
-        ),
+        if enabled is None or key_type is None:
+            service_evidence_complete = False
+
+    if required_services is not None:
+        if not required_services.issubset(services):
+            service_evidence_complete = False
+
+    serialized = {
+        "key_source": key_source,
+        "require_infrastructure_encryption": infrastructure_encryption,
         "services": services,
     }
+
+    evidence_complete = key_source is not None and service_evidence_complete
+
+    status = "available" if evidence_complete else "partial"
+
+    return serialized, status
 
 
 class AzureCollector(BaseCollector):
@@ -111,6 +150,7 @@ class AzureCollector(BaseCollector):
             )
 
         location = _string_value(getattr(account, "location", None))
+        account_kind = _string_value(getattr(account, "kind", None))
         tags_value = getattr(account, "tags", None)
 
         tags = {}
@@ -128,7 +168,13 @@ class AzureCollector(BaseCollector):
             getattr(account, "minimum_tls_version", None)
         )
 
+        serialized_encryption, encryption_status = _serialize_encryption(
+            encryption,
+            account_kind,
+        )
+
         properties = {
+            "account_kind": account_kind,
             "allow_blob_public_access": _boolean_value(
                 getattr(account, "allow_blob_public_access", None)
             ),
@@ -149,10 +195,8 @@ class AzureCollector(BaseCollector):
             "supports_https_traffic_only": _boolean_value(
                 getattr(account, "supports_https_traffic_only", None)
             ),
-            "encryption": _serialize_encryption(encryption),
-            "encryption_collection_status": (
-                "available" if encryption is not None else "unavailable"
-            ),
+            "encryption": serialized_encryption,
+            "encryption_collection_status": encryption_status,
         }
 
         return CloudResource(
