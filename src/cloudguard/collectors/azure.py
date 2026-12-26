@@ -193,7 +193,7 @@ class AzureCollector(BaseCollector):
                 "available" if minimum_tls_version is not None else "not_configured"
             ),
             "supports_https_traffic_only": _boolean_value(
-                getattr(account, "supports_https_traffic_only", None)
+                getattr(account, "enable_https_traffic_only", None)
             ),
             "encryption": serialized_encryption,
             "encryption_collection_status": encryption_status,
