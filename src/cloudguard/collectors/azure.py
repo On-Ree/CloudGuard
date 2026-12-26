@@ -3,6 +3,14 @@ from cloudguard.models import CloudResource
 
 ENCRYPTION_SERVICES = ("blob", "file", "queue", "table")
 
+REQUIRED_ENCRYPTION_SERVICES = {
+    "storagev2": frozenset({"blob", "file"}),
+    "storage": frozenset({"blob", "file"}),
+    "filestorage": frozenset({"file"}),
+    "blockblobstorage": frozenset({"blob"}),
+    "blobstorage": frozenset({"blob"}),
+}
+
 
 def _string_value(value: object) -> str | None:
     """Normalize an SDK string or string-backed enum value."""
@@ -26,6 +34,7 @@ def _boolean_value(value: object) -> bool | None:
 
 def _serialize_encryption(
     encryption: object,
+    account_kind: str | None,
 ) -> tuple[dict[str, object] | None, str]:
     """Extract encryption configuration and assess evidence completeness."""
 
@@ -37,19 +46,21 @@ def _serialize_encryption(
         getattr(encryption, "require_infrastructure_encryption", None)
     )
 
+    normalized_kind = account_kind.casefold() if account_kind else None
+    required_services = REQUIRED_ENCRYPTION_SERVICES.get(normalized_kind)
+
     services_object = getattr(encryption, "services", None)
     services: dict[str, dict[str, object | None]] = {}
 
-    service_evidence_complete = services_object is not None
-    service_found = False
+    service_evidence_complete = (
+        services_object is not None and required_services is not None
+    )
 
     for service_name in ENCRYPTION_SERVICES:
         service = getattr(services_object, service_name, None)
 
         if service is None:
             continue
-
-        service_found = True
 
         enabled = _boolean_value(getattr(service, "enabled", None))
         key_type = _string_value(getattr(service, "key_type", None))
@@ -62,15 +73,17 @@ def _serialize_encryption(
         if enabled is None or key_type is None:
             service_evidence_complete = False
 
+    if required_services is not None:
+        if not required_services.issubset(services):
+            service_evidence_complete = False
+
     serialized = {
         "key_source": key_source,
         "require_infrastructure_encryption": infrastructure_encryption,
         "services": services,
     }
 
-    evidence_complete = (
-        key_source is not None and service_evidence_complete and service_found
-    )
+    evidence_complete = key_source is not None and service_evidence_complete
 
     status = "available" if evidence_complete else "partial"
 
@@ -137,6 +150,7 @@ class AzureCollector(BaseCollector):
             )
 
         location = _string_value(getattr(account, "location", None))
+        account_kind = _string_value(getattr(account, "kind", None))
         tags_value = getattr(account, "tags", None)
 
         tags = {}
@@ -154,9 +168,13 @@ class AzureCollector(BaseCollector):
             getattr(account, "minimum_tls_version", None)
         )
 
-        serialized_encryption, encryption_status = _serialize_encryption(encryption)
+        serialized_encryption, encryption_status = _serialize_encryption(
+            encryption,
+            account_kind,
+        )
 
         properties = {
+            "account_kind": account_kind,
             "allow_blob_public_access": _boolean_value(
                 getattr(account, "allow_blob_public_access", None)
             ),
