@@ -68,7 +68,7 @@ def create_storage_account(**overrides):
             bypass="None",
         ),
         "minimum_tls_version": "TLS1_2",
-        "supports_https_traffic_only": True,
+        "enable_https_traffic_only": True,
         "encryption": encryption,
     }
 
@@ -134,6 +134,22 @@ def test_collect_normalizes_storage_account_configuration():
     }
 
 
+@pytest.mark.parametrize("https_only", [True, False, None])
+def test_collector_preserves_https_only_setting(https_only):
+    """Preserve true, false, and unknown HTTPS-only SDK values."""
+
+    account = create_storage_account(enable_https_traffic_only=https_only)
+
+    collector = AzureCollector(
+        subscription_id=SUBSCRIPTION_ID,
+        storage_client=FakeStorageClient([account]),
+    )
+
+    resource = collector.collect()[0]
+
+    assert resource.properties["supports_https_traffic_only"] is https_only
+
+
 def test_collect_returns_empty_list_when_subscription_has_no_accounts():
     """Verify an empty subscription produces no resources."""
 
@@ -169,7 +185,7 @@ def test_collector_preserves_missing_configuration_as_unknown():
         public_network_access=None,
         network_rule_set=None,
         minimum_tls_version=None,
-        supports_https_traffic_only=None,
+        enable_https_traffic_only=None,
         encryption=None,
     )
 
