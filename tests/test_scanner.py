@@ -320,3 +320,66 @@ def test_detected_network_exposure_remains_fail_with_incomplete_evidence():
         "NET001",
         "NET002",
     }
+
+
+# UNSUPPORTED RESOURCE TYPE TESTS
+
+
+def test_unsupported_resource_type_produces_not_assessed():
+    resource = create_detailed_resource(
+        "unregistered_resource",
+        {},
+    )
+
+    result = scan_resources_detailed([resource])
+
+    assert result.findings == []
+    assert len(result.assessments) == 1
+
+    assessment = result.assessments[0]
+
+    assert assessment.rule_id == "RESOURCE_TYPE_UNSUPPORTED"
+    assert assessment.resource_id == resource.id
+    assert assessment.status == AssessmentStatus.NOT_ASSESSED
+    assert "unregistered_resource" in assessment.reason
+    assert "aws" in assessment.reason
+
+
+def test_unsupported_resource_type_does_not_create_security_finding():
+    resource = create_detailed_resource(
+        "unregistered_resource",
+        {"public_access": True},
+    )
+
+    findings = scan_resources([resource])
+
+    assert findings == []
+
+
+def test_supported_and_unsupported_resources_are_both_assessed():
+    database = create_detailed_resource(
+        "database",
+        {"public_access": False},
+    )
+
+    unsupported = create_detailed_resource(
+        "unregistered_resource",
+        {},
+    )
+
+    result = scan_resources_detailed([database, unsupported])
+
+    assert result.findings == []
+    assert len(result.assessments) == 2
+
+    database_assessment = get_assessment(result, "DB001")
+    unsupported_assessment = get_assessment(
+        result,
+        "RESOURCE_TYPE_UNSUPPORTED",
+    )
+
+    assert database_assessment.resource_id == database.id
+    assert database_assessment.status == AssessmentStatus.PASS
+
+    assert unsupported_assessment.resource_id == unsupported.id
+    assert unsupported_assessment.status == AssessmentStatus.NOT_ASSESSED
