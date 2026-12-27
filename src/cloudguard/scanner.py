@@ -339,6 +339,21 @@ def scan_resources_detailed(
             (),
         )
 
+        if not definitions:
+            result.assessments.append(
+                RuleAssessment(
+                    rule_id="RESOURCE_TYPE_UNSUPPORTED",
+                    resource_id=resource.id,
+                    status=AssessmentStatus.NOT_ASSESSED,
+                    reason=(
+                        "No security rules are registered for resource type "
+                        f"'{resource.resource_type}' from provider "
+                        f"'{resource.provider}'."
+                    ),
+                )
+            )
+            continue
+
         for definition in definitions:
             finding = definition.check(resource)
             reason = definition.evidence_check(resource)
