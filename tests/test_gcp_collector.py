@@ -32,6 +32,11 @@ from cloudguard.models import AssessmentStatus
 from cloudguard.scanner import scan_resources_detailed
 
 LIST = "/storage/v1/b"
+ORG_POLICY = (
+    "/v2/projects/demo-project/policies/"
+    "storage.publicAccessPrevention:getEffectivePolicy"
+)
+DEFAULT_ORG_POLICY = {"spec": {"rules": [{"enforce": False}]}}
 NO_RETRY = DEFAULT_RETRY.with_predicate(lambda exc: False)
 
 IAM = {
@@ -122,7 +127,10 @@ class FakeTransport(requests.adapters.BaseAdapter):
 def routes(*buckets, **overrides):
     """Build a healthy set of routes, then apply per-source overrides."""
 
-    table = {LIST: {"items": list(buckets)}}
+    table = {
+        LIST: {"items": list(buckets)},
+        ORG_POLICY: overrides.get("project_policy", DEFAULT_ORG_POLICY),
+    }
 
     for item in buckets:
         base = f"{LIST}/{item.get('name')}"
@@ -139,6 +147,7 @@ def make_collector(table, session=None, project="demo-project", retry=NO_RETRY):
         # The SDK reads this attribute, which a plain Session does not define.
         session.is_mtls = False
 
+    table.setdefault(ORG_POLICY, DEFAULT_ORG_POLICY)
     transport = FakeTransport(table)
     session.mount("https://", transport)
     client = storage.Client(
@@ -639,6 +648,7 @@ def test_listing_fields_are_not_used_as_iam_or_acl_evidence():
     assert resource.properties["bucket_acl"] == BUCKET_ACL["items"]
     assert [path for _, path, _ in transport.requests] == [
         LIST,
+        ORG_POLICY,
         f"{LIST}/bucket-a/iam",
         f"{LIST}/bucket-a/acl",
         f"{LIST}/bucket-a/defaultObjectAcl",
@@ -696,7 +706,7 @@ def test_reads_use_a_ten_second_request_timeout():
     collector.collect()
 
     reads = [timeout for path, timeout in transport.timeouts if path != LIST]
-    assert reads == [10, 10, 10]
+    assert reads == [10, 10, 10, 10]
 
 
 @pytest.mark.parametrize(
@@ -868,10 +878,18 @@ def test_programming_errors_of_other_types_are_not_swallowed():
         gcp._read(operation)
 
 
-def test_collected_buckets_are_reported_as_not_assessed():
-    result = scan_resources_detailed([collect_one()])
+def test_collected_buckets_receive_gcp_storage_assessments():
+    resource = collect_one(project_policy={"spec": {"rules": [{"enforce": "unknown"}]}})
+    result = scan_resources_detailed([resource])
 
     assert result.findings == []
-    [assessment] = result.assessments
-    assert assessment.rule_id == "RESOURCE_TYPE_UNSUPPORTED"
-    assert assessment.status == AssessmentStatus.NOT_ASSESSED
+    assessments = {item.rule_id: item for item in result.assessments}
+
+    assert set(assessments) == {"GCPSTORAGE001", "GCPSTORAGE002"}
+    assert assessments["GCPSTORAGE001"].status == AssessmentStatus.PASS
+    assert assessments["GCPSTORAGE002"].status == AssessmentStatus.NOT_ASSESSED
+    assert (
+        assessments["GCPSTORAGE002"].reason
+        == "Public ACL access exists, but effective Public Access Prevention "
+        "could not be established."
+    )
