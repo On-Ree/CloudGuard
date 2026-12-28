@@ -28,6 +28,10 @@ azure = [
     "azure-mgmt-storage",
 ]
 
+gcp = [
+    "google-cloud-storage",
+]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
