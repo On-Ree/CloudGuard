@@ -29,6 +29,7 @@ from google.cloud.storage.retry import DEFAULT_RETRY
 from cloudguard.collectors import gcp
 from cloudguard.collectors.gcp import GCPCollector
 from cloudguard.models import AssessmentStatus
+from cloudguard.rules import gcp_storage
 from cloudguard.scanner import scan_resources_detailed
 
 LIST = "/storage/v1/b"
@@ -893,3 +894,183 @@ def test_collected_buckets_receive_gcp_storage_assessments():
         == "Public ACL access exists, but effective Public Access Prevention "
         "could not be established."
     )
+
+
+# Public grants alongside evidence the collector marks unrecognized
+
+ENFORCED_ORG_POLICY = {"spec": {"rules": [{"enforce": True}]}}
+PRIVATE_BUCKET_ACL = BUCKET_ACL["items"][0]
+CONDITION = {"title": "temporary", "expression": "request.time < timestamp('2030')"}
+
+
+def public_binding(principal, condition=None):
+    value = {"role": "roles/storage.objectViewer", "members": [principal]}
+
+    if condition is not None:
+        value["condition"] = condition
+
+    return value
+
+
+def assess(rule_id, item=None, **overrides):
+    result = scan_resources_detailed([collect_one(item, **overrides)])
+    [assessment] = [a for a in result.assessments if a.rule_id == rule_id]
+    assert any(f.rule_id == rule_id for f in result.findings) == (
+        assessment.status == AssessmentStatus.FAIL
+    )
+    return assessment
+
+
+@pytest.mark.parametrize("principal", gcp.PUBLIC_PRINCIPALS)
+@pytest.mark.parametrize(
+    ("unconditional", "conditional", "project_policy", "expected"),
+    [
+        (True, False, DEFAULT_ORG_POLICY, AssessmentStatus.FAIL),
+        (False, True, DEFAULT_ORG_POLICY, AssessmentStatus.NOT_ASSESSED),
+        (True, True, DEFAULT_ORG_POLICY, AssessmentStatus.FAIL),
+        (True, False, ENFORCED_ORG_POLICY, AssessmentStatus.PASS),
+        (False, True, ENFORCED_ORG_POLICY, AssessmentStatus.PASS),
+        (True, True, ENFORCED_ORG_POLICY, AssessmentStatus.PASS),
+        (True, True, (403, {}), AssessmentStatus.NOT_ASSESSED),
+    ],
+)
+def test_collected_public_iam_grants(
+    principal, unconditional, conditional, project_policy, expected
+):
+    bindings = []
+
+    if unconditional:
+        bindings.append(public_binding(principal))
+
+    if conditional:
+        bindings.append(public_binding(principal, CONDITION))
+
+    assessment = assess(
+        "GCPSTORAGE001",
+        iam={**IAM, "version": 3, "bindings": bindings},
+        project_policy=project_policy,
+    )
+
+    assert assessment.status == expected
+
+
+def test_malformed_binding_rejects_the_whole_collected_policy():
+    bindings = [public_binding("allUsers"), {"role": "roles/storage.objectViewer"}]
+
+    assessment = assess("GCPSTORAGE001", iam={**IAM, "bindings": bindings})
+
+    assert assessment.status == AssessmentStatus.NOT_ASSESSED
+
+
+@pytest.mark.parametrize("principal", gcp.PUBLIC_PRINCIPALS)
+@pytest.mark.parametrize(
+    ("source", "name", "role"),
+    [
+        ("acl", "bucket_acl", "OWNER"),
+        ("acl", "bucket_acl", "READER"),
+        ("acl", "bucket_acl", "WRITER"),
+        ("default_acl", "default_object_acl", "OWNER"),
+        ("default_acl", "default_object_acl", "READER"),
+    ],
+)
+def test_collected_public_acl_survives_unrelated_unknown_role(
+    principal, source, name, role
+):
+    body = BUCKET_ACL if source == "acl" else OBJECT_ACL
+    items = [
+        {"entity": principal, "role": role},
+        {"entity": "user-a@example.com", "role": "FUTURE_ROLE"},
+    ]
+    private = {**BUCKET_ACL, "items": [PRIVATE_BUCKET_ACL]}
+    overrides = {
+        "acl": private,
+        "default_acl": {**OBJECT_ACL, "items": [PRIVATE_BUCKET_ACL]},
+        source: {**body, "items": items},
+    }
+
+    assessment = assess("GCPSTORAGE002", **overrides)
+
+    assert assessment.status == AssessmentStatus.FAIL
+    assert assessment.reason == f"{name} evidence is unavailable or unrecognized."
+
+
+@pytest.mark.parametrize("principal", gcp.PUBLIC_PRINCIPALS)
+@pytest.mark.parametrize(
+    ("source", "role"),
+    [("acl", "FUTURE_ROLE"), ("default_acl", "WRITER")],
+)
+def test_collected_public_acl_with_unknown_role_is_not_a_grant(principal, source, role):
+    body = BUCKET_ACL if source == "acl" else OBJECT_ACL
+    overrides = {
+        "default_acl": {**OBJECT_ACL, "items": []},
+        source: {**body, "items": [{"entity": principal, "role": role}]},
+    }
+
+    assessment = assess("GCPSTORAGE002", **overrides)
+
+    assert assessment.status == AssessmentStatus.NOT_ASSESSED
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        (403, {}),
+        b"not json",
+        {**BUCKET_ACL, "items": [{"entity": "allUsers", "role": "READER"}, {}]},
+    ],
+)
+def test_unreadable_or_malformed_acl_is_not_a_grant(response):
+    assessment = assess(
+        "GCPSTORAGE002",
+        acl=response,
+        default_acl={**OBJECT_ACL, "items": []},
+    )
+
+    assert assessment.status == AssessmentStatus.NOT_ASSESSED
+
+
+def test_public_acl_with_unknown_role_under_enforced_bucket_pap_has_no_finding():
+    assessment = assess(
+        "GCPSTORAGE002",
+        bucket(prevention="enforced"),
+        acl={
+            **BUCKET_ACL,
+            "items": [
+                {"entity": "allUsers", "role": "READER"},
+                {"entity": "user-a@example.com", "role": "FUTURE_ROLE"},
+            ],
+        },
+    )
+
+    assert assessment.status == AssessmentStatus.NOT_ASSESSED
+
+
+# The rules repeat the collector's format checks, so the two must agree.
+
+
+@pytest.mark.parametrize(
+    "member", ["allUsers", "allAuthenticatedUsers", "user:a@b.com", "nobody", "", 1]
+)
+def test_rule_and_collector_agree_on_iam_principals(member):
+    assert gcp_storage._is_principal(member) == gcp._is_principal(member)
+
+
+@pytest.mark.parametrize(
+    "entity",
+    [
+        "allUsers",
+        "allAuthenticatedUsers",
+        "user-a@b.com",
+        "group-g",
+        "domain-d",
+        "project-p",
+        "user-",
+        "nobody",
+        "",
+        1,
+    ],
+)
+def test_rule_and_collector_agree_on_acl_entities(entity):
+    entry = {"entity": entity, "role": "READER"}
+
+    assert gcp_storage._is_valid_acl_entry(entry) == gcp._is_entity(entity)

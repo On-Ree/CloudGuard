@@ -3,6 +3,11 @@
 from cloudguard.models import CloudResource, Finding
 
 PUBLIC_PRINCIPALS = {"allUsers", "allAuthenticatedUsers"}
+ACL_ENTITY_PREFIXES = ("user-", "group-", "domain-", "project-")
+ACL_GRANTING_ROLES = {
+    "bucket_acl": {"OWNER", "READER", "WRITER"},
+    "default_object_acl": {"OWNER", "READER"},
+}
 
 
 def _properties(resource: CloudResource) -> dict | None:
@@ -61,21 +66,89 @@ def _conditional_public_iam_grant(properties: dict) -> bool:
     )
 
 
+def _is_principal(member: object) -> bool:
+    """Match the collector's accepted IAM principal formats."""
+    return isinstance(member, str) and (member in PUBLIC_PRINCIPALS or ":" in member)
+
+
+def _is_valid_binding(binding: object) -> bool:
+    """Return whether a normalized IAM binding is structurally valid."""
+    if not isinstance(binding, dict):
+        return False
+
+    role = binding.get("role")
+    members = binding.get("members")
+    condition = binding.get("condition")
+
+    return (
+        isinstance(role, str)
+        and bool(role.strip())
+        and isinstance(members, list)
+        and bool(members)
+        and all(map(_is_principal, members))
+        and (
+            condition is None
+            or (
+                isinstance(condition, dict)
+                and isinstance(condition.get("expression"), str)
+                and bool(condition["expression"].strip())
+            )
+        )
+    )
+
+
+def _iam_policy_is_assessable(properties: dict) -> bool:
+    """Return whether IAM bindings can be used as evidence.
+
+    Every binding must be valid. The collector also marks a valid policy
+    ``unrecognized`` when it has a conditional public binding, so no other
+    unrecognized policy is trusted.
+    """
+    status = properties.get("iam_policy_status")
+    policy = properties.get("iam_policy")
+
+    if status not in ("available", "unrecognized") or not isinstance(policy, dict):
+        return False
+
+    bindings = policy.get("bindings")
+
+    if not isinstance(bindings, list) or not all(map(_is_valid_binding, bindings)):
+        return False
+
+    return status == "available" or _conditional_public_iam_grant(properties)
+
+
+def _is_valid_acl_entry(entry: object) -> bool:
+    """Match the collector's accepted ACL entry format."""
+    if not isinstance(entry, dict):
+        return False
+
+    entity = entry.get("entity")
+    role = entry.get("role")
+
+    if not isinstance(entity, str) or not isinstance(role, str) or not role.strip():
+        return False
+
+    return entity in PUBLIC_PRINCIPALS or any(
+        entity.startswith(prefix) and len(entity) > len(prefix)
+        for prefix in ACL_ENTITY_PREFIXES
+    )
+
+
 def _public_acl_grant(properties: dict) -> bool:
-    """Check available ACL sources for confirmed public principals."""
-    for source in ("bucket_acl", "default_object_acl"):
-        if properties.get(f"{source}_status") != "available":
+    """Check each ACL source for a public principal with a granting role."""
+    for source, granting_roles in ACL_GRANTING_ROLES.items():
+        # "unrecognized" means some role is unknown. Other entries still count.
+        if properties.get(f"{source}_status") not in ("available", "unrecognized"):
             continue
 
         entries = properties.get(source)
 
-        if not isinstance(entries, list):
+        if not isinstance(entries, list) or not all(map(_is_valid_acl_entry, entries)):
             continue
 
         if any(
-            isinstance(entry, dict)
-            and isinstance(entry.get("entity"), str)
-            and entry["entity"] in PUBLIC_PRINCIPALS
+            entry["entity"] in PUBLIC_PRINCIPALS and entry["role"] in granting_roles
             for entry in entries
         ):
             return True
@@ -131,7 +204,7 @@ def check_gcp_public_iam_access(
     if properties is None:
         return None
 
-    if properties.get("iam_policy_status") != "available":
+    if not _iam_policy_is_assessable(properties):
         return None
 
     if not _public_iam_grant(properties):
@@ -212,34 +285,8 @@ def check_gcp_iam_evidence(resource: CloudResource) -> str | None:
     if properties is None:
         return "GCP bucket properties are unavailable."
 
-    if properties.get("iam_policy_status") != "available":
+    if not _iam_policy_is_assessable(properties):
         return "Bucket IAM policy evidence is unavailable or unrecognized."
-
-    policy = properties.get("iam_policy")
-
-    if not isinstance(policy, dict):
-        return "Bucket IAM policy evidence is invalid."
-
-    bindings = policy.get("bindings")
-
-    if not isinstance(bindings, list):
-        return "Bucket IAM policy bindings are invalid."
-
-    for binding in bindings:
-        if not isinstance(binding, dict):
-            return "A bucket IAM policy binding is invalid."
-
-        members = binding.get("members")
-
-        if not isinstance(members, list) or not all(
-            isinstance(member, str) for member in members
-        ):
-            return "Bucket IAM policy members are invalid."
-
-        condition = binding.get("condition")
-
-        if condition is not None and not isinstance(condition, dict):
-            return "A bucket IAM condition is invalid."
 
     has_unconditional_public_grant = _public_iam_grant(properties)
     has_conditional_public_grant = _conditional_public_iam_grant(properties)
@@ -292,11 +339,7 @@ def check_gcp_acl_evidence(resource: CloudResource) -> str | None:
             return f"{source} evidence is invalid."
 
         for entry in entries:
-            if (
-                not isinstance(entry, dict)
-                or not isinstance(entry.get("entity"), str)
-                or not isinstance(entry.get("role"), str)
-            ):
+            if not _is_valid_acl_entry(entry):
                 return f"An entry in {source} could not be interpreted."
 
     if _public_acl_grant(properties) and _effective_pap(properties) is None:

@@ -1,3 +1,5 @@
+import pytest
+
 from cloudguard.models import AssessmentStatus, CloudResource
 from cloudguard.scanner import scan_resources_detailed
 
@@ -331,3 +333,117 @@ def test_public_default_object_acl_finding_survives_unavailable_bucket_acl():
     assessment = assessment_for(result, "GCPSTORAGE002")
     assert assessment.status == AssessmentStatus.FAIL
     assert assessment.reason == "bucket_acl evidence is unavailable or unrecognized."
+
+
+def test_unrecognized_iam_policy_with_an_invalid_binding_is_not_trusted():
+    policy = public_iam_policy()
+    policy["bindings"].extend(conditional_public_iam_policy()["bindings"])
+    policy["bindings"].append({"role": "roles/storage.objectViewer"})
+    bucket = make_bucket(
+        iam_policy=policy,
+        iam_policy_status="unrecognized",
+        project_public_access_prevention=False,
+    )
+
+    result = scan_resources_detailed([bucket])
+
+    assert result.findings == []
+    assert (
+        assessment_for(result, "GCPSTORAGE001").status == AssessmentStatus.NOT_ASSESSED
+    )
+
+
+def test_unrecognized_iam_policy_without_a_conditional_cause_is_not_trusted():
+    bucket = make_bucket(
+        iam_policy=public_iam_policy(),
+        iam_policy_status="unrecognized",
+        project_public_access_prevention=False,
+    )
+
+    result = scan_resources_detailed([bucket])
+
+    assert result.findings == []
+    assert (
+        assessment_for(result, "GCPSTORAGE001").status == AssessmentStatus.NOT_ASSESSED
+    )
+
+
+def assert_not_confirmed(bucket, rule_id):
+    result = scan_resources_detailed([bucket])
+
+    assert result.findings == []
+    assert assessment_for(result, rule_id).status == AssessmentStatus.NOT_ASSESSED
+
+
+@pytest.mark.parametrize("status", ["available", "unrecognized"])
+@pytest.mark.parametrize(
+    "bad_binding",
+    [
+        None,
+        {"members": ["allUsers"]},
+        {"role": " ", "members": ["allUsers"]},
+        {"role": "roles/viewer", "members": []},
+        {"role": "roles/viewer", "members": "allUsers"},
+        {"role": "roles/viewer", "members": [None]},
+        {"role": "roles/viewer", "members": ["not-a-principal"]},
+        {"role": "roles/viewer", "members": ["allUsers"], "condition": "always"},
+        {"role": "roles/viewer", "members": ["allUsers"], "condition": {}},
+        {
+            "role": "roles/viewer",
+            "members": ["allUsers"],
+            "condition": {"expression": " "},
+        },
+    ],
+)
+def test_malformed_iam_binding_prevents_a_finding(status, bad_binding):
+    policy = public_iam_policy()
+    policy["bindings"].extend(conditional_public_iam_policy()["bindings"])
+    policy["bindings"].append(bad_binding)
+    bucket = make_bucket(
+        iam_policy=policy,
+        iam_policy_status=status,
+        project_public_access_prevention=False,
+    )
+
+    assert_not_confirmed(bucket, "GCPSTORAGE001")
+
+
+@pytest.mark.parametrize("status", ["available", "unrecognized"])
+@pytest.mark.parametrize("policy", [None, [], {}, {"bindings": "allUsers"}])
+def test_malformed_iam_policy_prevents_a_finding(status, policy):
+    bucket = make_bucket(
+        iam_policy=policy,
+        iam_policy_status=status,
+        project_public_access_prevention=False,
+    )
+
+    assert_not_confirmed(bucket, "GCPSTORAGE001")
+
+
+@pytest.mark.parametrize("status", ["available", "unrecognized"])
+@pytest.mark.parametrize("source", ["bucket_acl", "default_object_acl"])
+@pytest.mark.parametrize(
+    "bad_entry",
+    [
+        None,
+        {"role": "READER"},
+        {"entity": "allUsers"},
+        {"entity": "", "role": "READER"},
+        {"entity": "somebody", "role": "READER"},
+        {"entity": "user-", "role": "READER"},
+        {"entity": "group-", "role": "READER"},
+        {"entity": "domain-", "role": "READER"},
+        {"entity": "project-", "role": "READER"},
+        {"entity": "user-a@example.com", "role": ""},
+        {"entity": "user-a@example.com", "role": "  "},
+        {"entity": "user-a@example.com", "role": None},
+    ],
+)
+def test_malformed_acl_entry_prevents_a_finding(status, source, bad_entry):
+    overrides = {
+        source: [{"entity": "allUsers", "role": "READER"}, bad_entry],
+        f"{source}_status": status,
+    }
+    bucket = make_bucket(project_public_access_prevention=False, **overrides)
+
+    assert_not_confirmed(bucket, "GCPSTORAGE002")
