@@ -60,6 +60,62 @@ def _collect_azure_resources(subscription_id: str):
         raise RuntimeError(f"Azure collection failed: {exc}") from exc
 
 
+def _collect_gcp_resources(project_id: str):
+    """Collect live GCP Cloud Storage resources for one project."""
+
+    try:
+        from google.api_core import exceptions as google_api_exceptions
+        from google.auth import exceptions as google_auth_exceptions
+        from requests.exceptions import RequestException
+
+        from cloudguard.collectors.gcp import GCPCollector
+
+    except ImportError as exc:
+        raise RuntimeError(
+            "GCP scanning requires the optional dependencies. "
+            'Install them with: pip install -e ".[gcp]"'
+        ) from exc
+
+    try:
+        collector = GCPCollector(project_id=project_id)
+        return collector.collect()
+
+    except (
+        google_auth_exceptions.TransportError,
+        google_auth_exceptions.TimeoutError,
+        RequestException,
+    ) as exc:
+        raise RuntimeError(f"GCP connection failed: {exc}") from exc
+
+    except (
+        google_auth_exceptions.GoogleAuthError,
+        google_api_exceptions.Unauthorized,
+    ) as exc:
+        raise RuntimeError(
+            "GCP authentication failed. Configure Application Default "
+            "Credentials before running a live GCP scan."
+        ) from exc
+
+    except google_api_exceptions.Forbidden as exc:
+        raise RuntimeError(
+            f"GCP permission denied: {exc}. "
+            "Verify that the configured identity has the required "
+            "permissions for the requested project and Cloud Storage resources."
+        ) from exc
+
+    except google_api_exceptions.GoogleAPIError as exc:
+        raise RuntimeError(f"GCP collection failed: {exc}") from exc
+
+    except ImportError as exc:
+        raise RuntimeError(
+            "GCP scanning requires the optional dependencies. "
+            'Install them with: pip install -e ".[gcp]"'
+        ) from exc
+
+    except (RuntimeError, ValueError) as exc:
+        raise RuntimeError(f"GCP collection failed: {exc}") from exc
+
+
 def _display_results(
     resources_count: int,
     scan_result: ScanResult,
@@ -183,13 +239,18 @@ def main(argv: list[str] | None = None) -> int:
 
     scan_parser.add_argument(
         "--provider",
-        choices=("aws", "azure"),
+        choices=("aws", "azure", "gcp"),
         help="Cloud provider for live scanning.",
     )
 
     scan_parser.add_argument(
         "--subscription-id",
         help="Azure subscription ID. Required when using --provider azure.",
+    )
+
+    scan_parser.add_argument(
+        "--project-id",
+        help="GCP project ID. Required when using --provider gcp.",
     )
 
     scan_parser.add_argument(
@@ -218,12 +279,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.provider != "azure" and args.subscription_id is not None:
         scan_parser.error("--subscription-id can only be used with --provider azure.")
 
+    if args.provider == "gcp" and not args.project_id:
+        scan_parser.error("--project-id is required when using --provider gcp.")
+
+    if args.provider != "gcp" and args.project_id is not None:
+        scan_parser.error("--project-id can only be used with --provider gcp.")
+
     try:
         if args.provider == "aws":
             resources = _collect_aws_resources()
 
         elif args.provider == "azure":
             resources = _collect_azure_resources(args.subscription_id)
+
+        elif args.provider == "gcp":
+            resources = _collect_gcp_resources(args.project_id)
 
         else:
             resources = load_resources(args.file)
