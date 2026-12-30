@@ -7,10 +7,7 @@ from cloudguard.cli import main
 from cloudguard.models import CloudResource
 
 
-def test_cli_scans_resources_and_displays_findings(
-    tmp_path,
-    capsys,
-):
+def test_cli_scans_resources_and_displays_findings(tmp_path, capsys):
     resources = [
         {
             "id": "bucket-001",
@@ -32,14 +29,12 @@ def test_cli_scans_resources_and_displays_findings(
     file_path.write_text(json.dumps(resources), encoding="utf-8")
 
     exit_code = main(["scan", str(file_path)])
-
     captured = capsys.readouterr()
 
     assert exit_code == 0
     assert "Resources scanned: 1" in captured.out
     assert "Findings detected: 1" in captured.out
     assert "STORAGE001" in captured.out
-
     assert "ASSESSMENT COVERAGE" in captured.out
     assert "Total assessments: 4" in captured.out
     assert "PASS: 2" in captured.out
@@ -47,15 +42,11 @@ def test_cli_scans_resources_and_displays_findings(
     assert "NOT ASSESSED: 1" in captured.out
 
 
-def test_cli_reports_no_findings_for_empty_resources(
-    tmp_path,
-    capsys,
-):
+def test_cli_reports_no_findings_for_empty_resources(tmp_path, capsys):
     file_path = tmp_path / "empty.json"
     file_path.write_text("[]", encoding="utf-8")
 
     exit_code = main(["scan", str(file_path)])
-
     captured = capsys.readouterr()
 
     assert exit_code == 0
@@ -64,10 +55,7 @@ def test_cli_reports_no_findings_for_empty_resources(
     assert "Assessment coverage unavailable" in captured.out
 
 
-def test_cli_warns_when_some_checks_are_not_assessed(
-    tmp_path,
-    capsys,
-):
+def test_cli_warns_when_some_checks_are_not_assessed(tmp_path, capsys):
     resources = [
         {
             "id": "bucket-001",
@@ -90,7 +78,6 @@ def test_cli_warns_when_some_checks_are_not_assessed(
     file_path.write_text(json.dumps(resources), encoding="utf-8")
 
     exit_code = main(["scan", str(file_path)])
-
     captured = capsys.readouterr()
 
     assert exit_code == 0
@@ -104,7 +91,6 @@ def test_cli_handles_missing_file(tmp_path, capsys):
     file_path = tmp_path / "missing.json"
 
     exit_code = main(["scan", str(file_path)])
-
     captured = capsys.readouterr()
 
     assert exit_code == 2
@@ -116,17 +102,13 @@ def test_cli_handles_invalid_json(tmp_path, capsys):
     file_path.write_text("{invalid}", encoding="utf-8")
 
     exit_code = main(["scan", str(file_path)])
-
     captured = capsys.readouterr()
 
     assert exit_code == 2
     assert "Invalid JSON" in captured.err
 
 
-def test_cli_generates_json_and_html_reports(
-    tmp_path,
-    capsys,
-):
+def test_cli_generates_json_and_html_reports(tmp_path, capsys):
     resources = [
         {
             "id": "bucket-001",
@@ -160,7 +142,6 @@ def test_cli_generates_json_and_html_reports(
             str(html_path),
         ]
     )
-
     captured = capsys.readouterr()
 
     assert exit_code == 0
@@ -199,10 +180,7 @@ def test_cli_generates_json_and_html_reports(
     assert "HTML report saved to:" in captured.out
 
 
-def test_cli_scans_live_aws_resources(
-    tmp_path,
-    capsys,
-):
+def test_cli_scans_live_aws_resources(tmp_path, capsys):
     resources = [
         CloudResource(
             id="arn:aws:s3:::test-bucket",
@@ -336,3 +314,193 @@ def test_cli_handles_aws_connection_error(capsys):
     assert exit_code == 2
     assert "CloudGuard error:" in captured.err
     assert "AWS collection failed:" in captured.err
+
+
+def test_cli_scans_live_gcp_resources(capsys):
+    pytest.importorskip("google.cloud.storage")
+
+    resources = [
+        CloudResource(
+            id="projects/test-project/buckets/test-bucket",
+            provider="gcp",
+            resource_type="gcp_storage_bucket",
+            name="test-bucket",
+            region="US",
+            properties={},
+            tags={},
+        )
+    ]
+
+    with patch("cloudguard.collectors.gcp.GCPCollector") as collector:
+        collector.return_value.collect.return_value = resources
+
+        exit_code = main(
+            [
+                "scan",
+                "--provider",
+                "gcp",
+                "--project-id",
+                "test-project",
+            ]
+        )
+
+    captured = capsys.readouterr()
+
+    collector.assert_called_once_with(project_id="test-project")
+    collector.return_value.collect.assert_called_once_with()
+
+    assert exit_code == 0
+    assert "Resources scanned: 1" in captured.out
+
+
+def test_cli_handles_gcp_authentication_failure(capsys):
+    pytest.importorskip("google.auth")
+
+    from google.auth.exceptions import DefaultCredentialsError
+
+    with patch(
+        "cloudguard.collectors.gcp.GCPCollector",
+        side_effect=DefaultCredentialsError("Could not find default credentials."),
+    ):
+        exit_code = main(
+            [
+                "scan",
+                "--provider",
+                "gcp",
+                "--project-id",
+                "test-project",
+            ]
+        )
+
+    captured = capsys.readouterr()
+
+    assert exit_code == 2
+    assert "CloudGuard error:" in captured.err
+    assert "GCP authentication failed" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_cli_handles_gcp_authentication_failure_during_collection(capsys):
+    pytest.importorskip("google.auth")
+
+    from google.auth.exceptions import DefaultCredentialsError
+
+    with patch("cloudguard.collectors.gcp.GCPCollector") as collector:
+        collector.return_value.collect.side_effect = DefaultCredentialsError(
+            "Could not find default credentials."
+        )
+
+        exit_code = main(
+            [
+                "scan",
+                "--provider",
+                "gcp",
+                "--project-id",
+                "test-project",
+            ]
+        )
+
+    captured = capsys.readouterr()
+
+    assert exit_code == 2
+    assert "CloudGuard error:" in captured.err
+    assert "GCP authentication failed" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_cli_handles_gcp_permission_denied(capsys):
+    pytest.importorskip("google.api_core.exceptions")
+
+    from google.api_core.exceptions import Forbidden
+
+    with patch("cloudguard.collectors.gcp.GCPCollector") as collector:
+        collector.return_value.collect.side_effect = Forbidden("Permission denied.")
+
+        exit_code = main(
+            [
+                "scan",
+                "--provider",
+                "gcp",
+                "--project-id",
+                "test-project",
+            ]
+        )
+
+    captured = capsys.readouterr()
+
+    assert exit_code == 2
+    assert "CloudGuard error:" in captured.err
+    assert "GCP permission denied" in captured.err
+    assert "Permission denied." in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_cli_handles_gcp_connection_failure(capsys):
+    pytest.importorskip("google.auth.exceptions")
+
+    from google.auth.exceptions import TransportError
+
+    with patch("cloudguard.collectors.gcp.GCPCollector") as collector:
+        collector.return_value.collect.side_effect = TransportError(
+            "Network connection failed."
+        )
+
+        exit_code = main(
+            [
+                "scan",
+                "--provider",
+                "gcp",
+                "--project-id",
+                "test-project",
+            ]
+        )
+
+    captured = capsys.readouterr()
+
+    assert exit_code == 2
+    assert "CloudGuard error:" in captured.err
+    assert "GCP connection failed" in captured.err
+    assert "Network connection failed." in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_cli_dispatches_gcp_without_calling_azure(capsys):
+    """GCP provider selection must invoke only the GCP collector."""
+    resources = [
+        CloudResource(
+            id="projects/test-project/buckets/test-bucket",
+            provider="gcp",
+            resource_type="gcp_storage_bucket",
+            name="test-bucket",
+            region="US",
+            properties={},
+            tags={},
+        )
+    ]
+
+    with (
+        patch(
+            "cloudguard.cli._collect_gcp_resources",
+            return_value=resources,
+        ) as gcp_collector,
+        patch("cloudguard.cli._collect_azure_resources") as azure_collector,
+        patch("cloudguard.cli._collect_aws_resources") as aws_collector,
+    ):
+        exit_code = main(
+            [
+                "scan",
+                "--provider",
+                "gcp",
+                "--project-id",
+                "test-project",
+            ]
+        )
+
+    captured = capsys.readouterr()
+
+    gcp_collector.assert_called_once_with("test-project")
+    azure_collector.assert_not_called()
+    aws_collector.assert_not_called()
+
+    assert exit_code == 0
+    assert "Resources scanned: 1" in captured.out
