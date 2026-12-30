@@ -16,6 +16,8 @@ Statuses:
 * ``not_applicable``: ACLs are disabled by uniform bucket-level access.
 * ``access_denied``, ``not_found``, ``api_error``, ``network_error`` and
   ``invalid_response``: the read failed.
+* ``not_collected``: project-level policy evidence was not supplied to a direct
+  normalization call.
 
 Bucket metadata comes from the SDK's listing pages (``Page.raw_page``). IAM and
 ACL responses are read from the documented JSON API with google-auth's
@@ -33,6 +35,8 @@ RESOURCE_TYPE = "gcp_storage_bucket"
 PUBLIC_ACCESS_PREVENTION_VALUES = ("enforced", "inherited")
 PUBLIC_PRINCIPALS = ("allUsers", "allAuthenticatedUsers")
 IAM_POLICY_VERSION = 3
+PUBLIC_ACCESS_PREVENTION_CONSTRAINT = "storage.publicAccessPrevention"
+ORG_POLICY_API_ENDPOINT = "https://orgpolicy.googleapis.com"
 
 # Limits for per-bucket reads. Bucket listing keeps the SDK's default retry.
 READ_DEADLINE_SECONDS = 30
@@ -118,6 +122,84 @@ def _public_access_prevention(raw: dict) -> tuple[str | None, str]:
         return value, "unrecognized"
 
     return value, "available"
+
+
+def _validate_effective_public_access_prevention_policy(
+    body: object,
+) -> tuple[bool | None, str]:
+    """Validate the evaluated project policy for Cloud Storage public access.
+
+    The effective-policy API evaluates inherited organization, folder and
+    project policies. A boolean constraint has one unconditional effective
+    rule. An empty rule list means the constraint is not enforced; Google's
+    Cloud Storage documentation states that public access prevention does not
+    apply when the constraint is unset throughout the hierarchy.
+    """
+
+    if not isinstance(body, dict):
+        raise EvidenceError("Effective organization policy is not an object.")
+
+    spec = body.get("spec")
+
+    if not isinstance(spec, dict):
+        raise EvidenceError("Effective organization policy has no valid spec.")
+
+    reset = spec.get("reset", False)
+
+    if type(reset) is not bool:
+        raise EvidenceError("Effective organization policy reset flag is invalid.")
+
+    if reset:
+        # The REST API represents an empty rules list and false inheritance
+        # with omitted fields as well as explicit default values.
+        rules = spec.get("rules", [])
+
+        if not isinstance(rules, list) or rules:
+            raise EvidenceError(
+                "Reset organization policy must have an empty rules list."
+            )
+
+        inherit_from_parent = spec.get("inheritFromParent", False)
+
+        if type(inherit_from_parent) is not bool:
+            raise EvidenceError(
+                "Reset organization policy inheritance flag is invalid."
+            )
+
+        if inherit_from_parent:
+            raise EvidenceError(
+                "Reset organization policy must not inherit from its parent."
+            )
+
+        # Reset restores the constraint's default behavior. For this Cloud
+        # Storage constraint, the default does not enforce public access
+        # prevention.
+        return False, "available"
+
+    rules = spec.get("rules")
+
+    if not isinstance(rules, list):
+        raise EvidenceError("Effective organization policy rules are invalid.")
+
+    if not rules:
+        return False, "available"
+
+    if len(rules) != 1 or not isinstance(rules[0], dict):
+        return None, "unrecognized"
+
+    rule = rules[0]
+
+    # getEffectivePolicy returns evaluated rules. Conditions should already
+    # have been evaluated and removed by the service.
+    if rule.get("condition") is not None:
+        return None, "unrecognized"
+
+    enforced = rule.get("enforce")
+
+    if type(enforced) is not bool:
+        raise EvidenceError("Effective organization policy has no boolean rule.")
+
+    return enforced, "available"
 
 
 def _encryption(raw: dict) -> tuple[dict | None, str]:
@@ -357,7 +439,7 @@ class GCPCollector(BaseCollector):
             project=self.project_id,
             retry=self.list_retry,
         )
-        resources = []
+        raw_buckets = []
 
         for page in listing.pages:
             items = page.raw_page.get("items", [])
@@ -367,9 +449,52 @@ class GCPCollector(BaseCollector):
             ):
                 raise ValueError("GCP returned an invalid bucket list.")
 
-            resources.extend(self._normalize_bucket(item) for item in items)
+            raw_buckets.extend(items)
 
-        return resources
+        if not raw_buckets:
+            return []
+
+        # The effective policy is project-scoped, so collect it once and reuse
+        # the same evaluated evidence for every bucket in this project.
+        project_policy, project_policy_status, project_policy_error = _read(
+            lambda: _validate_effective_public_access_prevention_policy(
+                self._get_effective_public_access_prevention_policy()
+            )
+        )
+        project_policy_evidence = (
+            project_policy,
+            project_policy_status,
+            project_policy_error,
+        )
+
+        return [
+            self._normalize_bucket(item, project_policy_evidence)
+            for item in raw_buckets
+        ]
+
+    def _get_effective_public_access_prevention_policy(self) -> object:
+        """GET the evaluated Storage PAP organization policy for this project."""
+
+        from google.api_core import exceptions as api_exceptions
+
+        resource_name = (
+            f"projects/{self.project_id}/policies/{PUBLIC_ACCESS_PREVENTION_CONSTRAINT}"
+        )
+        url = (
+            f"{ORG_POLICY_API_ENDPOINT}/v2/"
+            f"{quote(resource_name, safe='/')}"
+            ":getEffectivePolicy"
+        )
+
+        def request():
+            response = self.session.request("GET", url, timeout=REQUEST_TIMEOUT_SECONDS)
+
+            if response.status_code != 200:
+                raise api_exceptions.from_http_response(response)
+
+            return response.json()
+
+        return self.read_retry(request)()
 
     def _get_json(self, name: str, path: str, params: dict | None = None) -> object:
         """GET one bucket sub-resource from the Cloud Storage JSON API."""
@@ -393,7 +518,11 @@ class GCPCollector(BaseCollector):
 
         return self.read_retry(request)()
 
-    def _normalize_bucket(self, raw: dict) -> CloudResource:
+    def _normalize_bucket(
+        self,
+        raw: dict,
+        project_policy_evidence: tuple[bool | None, str, str | None] | None = None,
+    ) -> CloudResource:
         # ``raw`` is one listing item. The SDK's Bucket properties substitute
         # defaults such as "inherited" and False for absent fields.
         name = _text(raw.get("name"))
@@ -402,6 +531,28 @@ class GCPCollector(BaseCollector):
             raise ValueError("GCP returned a storage bucket without a valid name.")
 
         errors: list[dict[str, str]] = []
+
+        if project_policy_evidence is None:
+            project_prevention, project_prevention_status, project_prevention_error = (
+                None,
+                "not_collected",
+                None,
+            )
+        else:
+            (
+                project_prevention,
+                project_prevention_status,
+                project_prevention_error,
+            ) = project_policy_evidence
+
+        if project_prevention_error is not None:
+            errors.append(
+                {
+                    "source": "project_public_access_prevention_policy",
+                    "status": project_prevention_status,
+                    "error": project_prevention_error,
+                }
+            )
 
         def read(source: str, operation):
             value, status, error = _read(operation)
@@ -467,6 +618,8 @@ class GCPCollector(BaseCollector):
             "storage_class_status": storage_class_status,
             "public_access_prevention": prevention,
             "public_access_prevention_status": prevention_status,
+            "project_public_access_prevention": project_prevention,
+            "project_public_access_prevention_status": project_prevention_status,
             "uniform_bucket_level_access": uniform,
             "uniform_bucket_level_access_status": uniform_status,
             "iam_policy": policy,

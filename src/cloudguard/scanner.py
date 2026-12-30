@@ -20,6 +20,12 @@ from cloudguard.rules.azure_storage import (
     check_azure_weak_tls,
 )
 from cloudguard.rules.database import check_public_database_access
+from cloudguard.rules.gcp_storage import (
+    check_gcp_acl_evidence,
+    check_gcp_iam_evidence,
+    check_gcp_public_acl_access,
+    check_gcp_public_iam_access,
+)
 from cloudguard.rules.iam import (
     check_broad_iam_permissions,
     check_wildcard_iam_permissions,
@@ -263,6 +269,18 @@ _RULES_BY_RESOURCE_TYPE = {
             "AZSTORAGE004",
             check_azure_https_only_disabled,
             check_azure_https_evidence,
+        ),
+    ),
+    "gcp_storage_bucket": (
+        RuleDefinition(
+            "GCPSTORAGE001",
+            check_gcp_public_iam_access,
+            check_gcp_iam_evidence,
+        ),
+        RuleDefinition(
+            "GCPSTORAGE002",
+            check_gcp_public_acl_access,
+            check_gcp_acl_evidence,
         ),
     ),
     "iam_policy": (
