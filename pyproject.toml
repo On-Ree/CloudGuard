@@ -30,6 +30,9 @@ azure = [
 
 gcp = [
     "google-cloud-storage",
+    "google-auth",
+    "google-api-core",
+    "requests",
 ]
 
 [tool.setuptools.packages.find]
