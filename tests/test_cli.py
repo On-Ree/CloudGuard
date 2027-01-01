@@ -504,3 +504,43 @@ def test_cli_dispatches_gcp_without_calling_azure(capsys):
 
     assert exit_code == 0
     assert "Resources scanned: 1" in captured.out
+
+
+def test_cli_passes_optional_gcp_organization_id(capsys):
+    pytest.importorskip("google.cloud.storage")
+
+    with patch("cloudguard.collectors.gcp.GCPCollector") as collector:
+        collector.return_value.collect.return_value = []
+
+        exit_code = main(
+            [
+                "scan",
+                "--provider",
+                "gcp",
+                "--project-id",
+                "test-project",
+                "--organization-id",
+                "123456789012",
+            ]
+        )
+
+    collector.assert_called_once_with(
+        project_id="test-project",
+        organization_id="123456789012",
+    )
+    assert exit_code == 0
+
+
+def test_cli_rejects_gcp_organization_id_for_other_providers():
+    with pytest.raises(SystemExit) as exc_info:
+        main(
+            [
+                "scan",
+                "--provider",
+                "aws",
+                "--organization-id",
+                "123456789012",
+            ]
+        )
+
+    assert exc_info.value.code == 2

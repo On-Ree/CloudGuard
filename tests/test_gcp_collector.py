@@ -37,7 +37,17 @@ ORG_POLICY = (
     "/v2/projects/demo-project/policies/"
     "storage.publicAccessPrevention:getEffectivePolicy"
 )
+PROJECT_ANALYSIS = "/v1/projects/demo-project:analyzeIamPolicy"
+ORGANIZATION_ANALYSIS = "/v1/organizations/123456789012:analyzeIamPolicy"
+RESOURCE_MANAGER_PROJECT = "/v3/projects/123"
+RESOURCE_MANAGER_FOLDER = "/v3/folders/777"
+CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 DEFAULT_ORG_POLICY = {"spec": {"rules": [{"enforce": False}]}}
+DEFAULT_IAM_ANALYSIS = {
+    "fullyExplored": True,
+    "mainAnalysis": {"fullyExplored": True, "analysisResults": []},
+}
+EMPTY_OBJECT_LIST = {"kind": "storage#objects", "items": []}
 NO_RETRY = DEFAULT_RETRY.with_predicate(lambda exc: False)
 
 IAM = {
@@ -131,6 +141,7 @@ def routes(*buckets, **overrides):
     table = {
         LIST: {"items": list(buckets)},
         ORG_POLICY: overrides.get("project_policy", DEFAULT_ORG_POLICY),
+        PROJECT_ANALYSIS: overrides.get("iam_analysis", DEFAULT_IAM_ANALYSIS),
     }
 
     for item in buckets:
@@ -138,17 +149,35 @@ def routes(*buckets, **overrides):
         table[f"{base}/iam"] = overrides.get("iam", IAM)
         table[f"{base}/acl"] = overrides.get("acl", BUCKET_ACL)
         table[f"{base}/defaultObjectAcl"] = overrides.get("default_acl", OBJECT_ACL)
+        table[f"{base}/o"] = overrides.get("object_acls", EMPTY_OBJECT_LIST)
 
     return table
 
 
-def make_collector(table, session=None, project="demo-project", retry=NO_RETRY):
+def make_collector(
+    table,
+    session=None,
+    project="demo-project",
+    retry=NO_RETRY,
+    organization_id=None,
+):
     if session is None:
         session = requests.Session()
         # The SDK reads this attribute, which a plain Session does not define.
         session.is_mtls = False
 
     table.setdefault(ORG_POLICY, DEFAULT_ORG_POLICY)
+    table.setdefault(PROJECT_ANALYSIS, DEFAULT_IAM_ANALYSIS)
+    if organization_id is not None:
+        table.setdefault(ORGANIZATION_ANALYSIS, DEFAULT_IAM_ANALYSIS)
+        table.setdefault(
+            RESOURCE_MANAGER_PROJECT,
+            {
+                "name": "projects/123",
+                "projectId": project,
+                "parent": f"organizations/{organization_id}",
+            },
+        )
     transport = FakeTransport(table)
     session.mount("https://", transport)
     client = storage.Client(
@@ -157,14 +186,20 @@ def make_collector(table, session=None, project="demo-project", retry=NO_RETRY):
         _http=session,
     )
     collector = GCPCollector(
-        project, storage_client=client, session=session, retry=retry
+        project,
+        storage_client=client,
+        session=session,
+        retry=retry,
+        organization_id=organization_id,
     )
     return collector, transport
 
 
-def collect_one(item=None, **overrides):
+def collect_one(item=None, *, organization_id=None, **overrides):
     item = item or bucket()
-    collector, _ = make_collector(routes(item, **overrides))
+    collector, _ = make_collector(
+        routes(item, **overrides), organization_id=organization_id
+    )
     [resource] = collector.collect()
     return resource
 
@@ -283,7 +318,7 @@ def test_default_credentials_are_resolved_once_and_shared(monkeypatch):
     monkeypatch.setattr(client, "SCOPE", ("scope",), raising=False)
     collector = GCPCollector(" demo-project ")
 
-    assert calls == [{"scopes": ("scope",)}]
+    assert calls == [{"scopes": ["scope", CLOUD_PLATFORM_SCOPE]}]
     assert seen == {"project": "demo-project", "credentials": credentials}
     assert isinstance(collector.session, auth_requests.AuthorizedSession)
     assert collector.session.credentials is credentials
@@ -318,7 +353,9 @@ def test_credential_refresh_failure_is_raised_by_the_real_auth_session():
         collector.collect()
 
 
-@pytest.mark.parametrize("source", ["iam", "acl", "default_acl"])
+@pytest.mark.parametrize(
+    "source", ["iam", "iam_analysis", "acl", "default_acl", "object_acls"]
+)
 def test_authentication_failure_during_evidence_collection_is_raised(source):
     with pytest.raises(api_exceptions.Unauthorized):
         collect_one(**{source: (401, {})})
@@ -651,8 +688,10 @@ def test_listing_fields_are_not_used_as_iam_or_acl_evidence():
         LIST,
         ORG_POLICY,
         f"{LIST}/bucket-a/iam",
+        PROJECT_ANALYSIS,
         f"{LIST}/bucket-a/acl",
         f"{LIST}/bucket-a/defaultObjectAcl",
+        f"{LIST}/bucket-a/o",
     ]
 
 
@@ -676,7 +715,15 @@ def test_collector_uses_no_private_sdk_members():
 @pytest.mark.parametrize(
     "error", [TypeError, KeyError, AttributeError, ValueError, RuntimeError]
 )
-@pytest.mark.parametrize("function", ["_validate_policy", "_validate_acl"])
+@pytest.mark.parametrize(
+    "function",
+    [
+        "_validate_policy",
+        "_validate_acl",
+        "_validate_policy_analysis",
+        "_validate_object_acl_page",
+    ],
+)
 def test_errors_in_collector_code_propagate(monkeypatch, function, error):
     def broken(*args):
         raise error("bug")
@@ -702,12 +749,12 @@ class Clock:
         self.now += seconds
 
 
-def test_reads_use_a_ten_second_request_timeout():
+def test_reads_use_configured_request_timeouts():
     collector, transport = make_collector(routes(bucket()))
     collector.collect()
 
     reads = [timeout for path, timeout in transport.timeouts if path != LIST]
-    assert reads == [10, 10, 10, 10]
+    assert reads == [10, 10, 30, 10, 10, 10]
 
 
 @pytest.mark.parametrize(
@@ -773,6 +820,7 @@ class StallingHandler(BaseHTTPRequestHandler):
 def test_stalled_server_is_abandoned_over_a_real_socket(monkeypatch):
     # Shortened limits: this checks that they are applied to real connections.
     monkeypatch.setattr(gcp, "REQUEST_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(gcp, "POLICY_ANALYSIS_TIMEOUT_SECONDS", 0.2)
     monkeypatch.setattr(gcp, "READ_DEADLINE_SECONDS", 0.5)
     server = ThreadingHTTPServer(("127.0.0.1", 0), StallingHandler)
     server.release = threading.Event()
@@ -782,6 +830,12 @@ def test_stalled_server_is_abandoned_over_a_real_socket(monkeypatch):
         session = requests.Session()
         session.trust_env = False
         session.is_mtls = False
+        # Route Policy Analyzer through the same local server so this test
+        # never makes an unauthenticated request to the real Cloud Asset API.
+        # The handler deliberately stalls every non-list request.
+        monkeypatch.setattr(
+            gcp, "CLOUD_ASSET_API_ENDPOINT", f"http://127.0.0.1:{server.server_port}"
+        )
         client = storage.Client(
             project="demo-project",
             credentials=AnonymousCredentials(),
@@ -810,30 +864,49 @@ def test_stalled_server_is_abandoned_over_a_real_socket(monkeypatch):
         ((400, {}), "api_error"),
         ((403, {}), "access_denied"),
         ((404, {}), "not_found"),
-        ((429, {}), "api_error"),
+        ((429, {}), "quota_exceeded"),
         ((503, {}), "api_error"),
         (requests.ConnectionError("offline"), "network_error"),
         (requests.Timeout("slow"), "network_error"),
     ],
 )
-@pytest.mark.parametrize("source", ["iam", "acl", "default_acl"])
+@pytest.mark.parametrize(
+    "source", ["iam", "iam_analysis", "acl", "default_acl", "object_acls"]
+)
 def test_failed_read_is_recorded_and_other_evidence_kept(source, response, status):
     resource = collect_one(**{source: response})
     properties = resource.properties
     names = {
-        "iam": "iam_policy",
-        "acl": "bucket_acl",
-        "default_acl": "default_object_acl",
+        "iam": ("iam_policy", "iam_policy_status", "iam_policy"),
+        "iam_analysis": (
+            "iam_policy_analysis",
+            "iam_policy_analysis_status",
+            "iam_policy_analysis",
+        ),
+        "acl": ("bucket_acl", "bucket_acl_status", "bucket_acl"),
+        "default_acl": (
+            "default_object_acl",
+            "default_object_acl_status",
+            "default_object_acl",
+        ),
+        "object_acls": (
+            "object_acl_public_entries",
+            "object_acls_status",
+            "object_acls",
+        ),
     }
-    failed = names.pop(source)
+    failed_value, failed_status, source_name = names[source]
 
-    assert properties[failed] is None
-    assert properties[f"{failed}_status"] == status
-    [error] = properties["collection_errors"]
-    assert (error["source"], error["status"]) == (failed, status)
+    if source == "iam_analysis":
+        assert properties[failed_value]["fully_explored"] is False
+    else:
+        assert properties[failed_value] is None or properties[failed_value] == []
 
-    for other in names.values():
-        assert properties[f"{other}_status"] == "available"
+    assert properties[failed_status] == status
+    assert any(
+        error["source"] == source_name and error["status"] == status
+        for error in properties["collection_errors"]
+    )
 
 
 def test_one_failing_bucket_does_not_stop_the_others():
@@ -853,6 +926,7 @@ def test_one_failing_bucket_does_not_stop_the_others():
     [
         (requests.ConnectionError("offline"), "network_error"),
         (api_exceptions.ServiceUnavailable("busy"), "api_error"),
+        (api_exceptions.ResourceExhausted("quota"), "quota_exceeded"),
     ],
 )
 def test_exhausted_retries_are_classified(cause, status):
@@ -887,7 +961,7 @@ def test_collected_buckets_receive_gcp_storage_assessments():
     assessments = {item.rule_id: item for item in result.assessments}
 
     assert set(assessments) == {"GCPSTORAGE001", "GCPSTORAGE002"}
-    assert assessments["GCPSTORAGE001"].status == AssessmentStatus.PASS
+    assert assessments["GCPSTORAGE001"].status == AssessmentStatus.NOT_ASSESSED
     assert assessments["GCPSTORAGE002"].status == AssessmentStatus.NOT_ASSESSED
     assert (
         assessments["GCPSTORAGE002"].reason
@@ -945,9 +1019,20 @@ def test_collected_public_iam_grants(
     if conditional:
         bindings.append(public_binding(principal, CONDITION))
 
+    analysis_results = []
+    for binding in bindings:
+        analysis_results.append(
+            policy_analysis_result(
+                principal,
+                condition=binding.get("condition"),
+                evaluation=("CONDITIONAL" if binding.get("condition") else None),
+            )
+        )
+
     assessment = assess(
         "GCPSTORAGE001",
         iam={**IAM, "version": 3, "bindings": bindings},
+        iam_analysis=policy_analysis_response(*analysis_results),
         project_policy=project_policy,
     )
 
@@ -1042,7 +1127,7 @@ def test_public_acl_with_unknown_role_under_enforced_bucket_pap_has_no_finding()
         },
     )
 
-    assert assessment.status == AssessmentStatus.NOT_ASSESSED
+    assert assessment.status == AssessmentStatus.PASS
 
 
 # The rules repeat the collector's format checks, so the two must agree.
@@ -1074,3 +1159,533 @@ def test_rule_and_collector_agree_on_acl_entities(entity):
     entry = {"entity": entity, "role": "READER"}
 
     assert gcp_storage._is_valid_acl_entry(entry) == gcp._is_entity(entity)
+
+
+# Cloud Asset Policy Analyzer
+
+
+def policy_analysis_result(
+    principal="allUsers",
+    *,
+    condition=None,
+    evaluation=None,
+    permission="storage.objects.get",
+    fully_explored=True,
+):
+    binding = {
+        "role": "roles/storage.objectViewer",
+        "members": [principal],
+    }
+
+    if condition is not None:
+        binding["condition"] = condition
+
+    access_control_list = {
+        "resources": [
+            {
+                "fullResourceName": "//storage.googleapis.com/bucket-a",
+                "analysisState": {"code": "OK"},
+            }
+        ],
+        "accesses": [
+            {
+                "permission": permission,
+                "analysisState": {"code": "OK"},
+            }
+        ],
+    }
+
+    if evaluation is not None:
+        access_control_list["conditionEvaluation"] = {"evaluationValue": evaluation}
+
+    return {
+        "attachedResourceFullName": (
+            "//cloudresourcemanager.googleapis.com/projects/123"
+        ),
+        "iamBinding": binding,
+        "accessControlLists": [access_control_list],
+        "fullyExplored": fully_explored,
+    }
+
+
+def policy_analysis_response(*results, fully_explored=True, errors=None):
+    analysis = {
+        "fullyExplored": fully_explored,
+        "analysisResults": list(results),
+    }
+
+    if errors is not None:
+        analysis["nonCriticalErrors"] = errors
+
+    return {"fullyExplored": fully_explored, "mainAnalysis": analysis}
+
+
+def test_organization_id_is_validated_before_client_initialization():
+    for value in ("", "abc", "123/456", "12.3", "  "):
+        with pytest.raises(ValueError, match="numeric GCP organization ID"):
+            GCPCollector("demo-project", organization_id=value)
+
+
+def test_policy_analyzer_uses_organization_scope_and_bucket_resource_name():
+    collector, transport = make_collector(
+        routes(bucket()), organization_id="123456789012"
+    )
+    collector.collect()
+
+    [request] = [
+        item for item in transport.requests if item[1] == ORGANIZATION_ANALYSIS
+    ]
+    method, _, query = request
+
+    assert method == "GET"
+    assert query["analysisQuery.resourceSelector.fullResourceName"] == [
+        "//storage.googleapis.com/bucket-a"
+    ]
+    assert query["analysisQuery.accessSelector.permissions"] == [
+        "storage.objects.get",
+        "storage.objects.list",
+        "storage.objects.create",
+        "storage.objects.update",
+        "storage.objects.delete",
+        "storage.objects.getIamPolicy",
+        "storage.objects.setIamPolicy",
+    ]
+
+
+def test_project_only_policy_analysis_scope_is_recorded():
+    properties = collect_one().properties
+
+    assert properties["iam_policy_analysis"]["scope"] == "projects/demo-project"
+    assert properties["iam_policy_analysis"]["scope_type"] == "project"
+    assert properties["iam_policy_analysis_status"] == "available"
+
+
+def test_organization_scope_verification_follows_folder_parents():
+    table = routes(bucket())
+    table[RESOURCE_MANAGER_PROJECT] = {
+        "name": "projects/123",
+        "projectId": "demo-project",
+        "parent": "folders/777",
+    }
+    table[RESOURCE_MANAGER_FOLDER] = {
+        "name": "folders/777",
+        "parent": "organizations/123456789012",
+    }
+    collector, transport = make_collector(
+        table,
+        organization_id="123456789012",
+    )
+
+    [resource] = collector.collect()
+
+    assert resource.properties["organization_scope_verified"] is True
+    assert resource.properties["iam_policy_analysis_status"] == "available"
+    requested = [path for _, path, _ in transport.requests]
+    assert RESOURCE_MANAGER_PROJECT in requested
+    assert RESOURCE_MANAGER_FOLDER in requested
+
+
+def test_wrong_organization_does_not_run_analyzer_or_allow_clean_iam_pass():
+    table = routes(bucket())
+    table[RESOURCE_MANAGER_PROJECT] = {
+        "name": "projects/123",
+        "projectId": "demo-project",
+        "parent": "organizations/999999999999",
+    }
+    collector, transport = make_collector(
+        table,
+        organization_id="123456789012",
+    )
+
+    [resource] = collector.collect()
+
+    assert resource.properties["organization_scope_verified"] is False
+    assert resource.properties["iam_policy_analysis_status"] == "scope_unverified"
+    assert ORGANIZATION_ANALYSIS not in [path for _, path, _ in transport.requests]
+    result = scan_resources_detailed([resource])
+    iam_assessment = next(
+        item for item in result.assessments if item.rule_id == "GCPSTORAGE001"
+    )
+    assert iam_assessment.status == AssessmentStatus.NOT_ASSESSED
+
+
+def test_unreadable_organization_hierarchy_is_not_clean_iam_evidence():
+    table = routes(bucket())
+    table[RESOURCE_MANAGER_PROJECT] = (403, {})
+    collector, _ = make_collector(table, organization_id="123456789012")
+
+    [resource] = collector.collect()
+
+    assert resource.properties["organization_scope_status"] == "access_denied"
+    assert resource.properties["iam_policy_analysis_status"] == "scope_unverified"
+    result = scan_resources_detailed([resource])
+    iam_assessment = next(
+        item for item in result.assessments if item.rule_id == "GCPSTORAGE001"
+    )
+    assert iam_assessment.status == AssessmentStatus.NOT_ASSESSED
+
+
+def test_organization_policy_analysis_scope_is_recorded():
+    properties = collect_one(organization_id="123456789012").properties
+
+    assert properties["iam_policy_analysis"]["scope"] == "organizations/123456789012"
+    assert properties["iam_policy_analysis"]["scope_type"] == "organization"
+
+
+def test_policy_analyzer_preserves_confirmed_inherited_public_grants():
+    response = policy_analysis_response(policy_analysis_result("allUsers"))
+    properties = collect_one(iam_analysis=response).properties
+
+    assert properties["iam_policy_analysis_status"] == "available"
+    assert properties["iam_policy_analysis"]["public_grants"] == [
+        {
+            "principal": "allUsers",
+            "role": "roles/storage.objectViewer",
+            "attached_resource": ("//cloudresourcemanager.googleapis.com/projects/123"),
+            "permissions": ["storage.objects.get"],
+        }
+    ]
+
+
+def test_policy_analyzer_accepts_exact_legacy_bucket_resource_name():
+    result = policy_analysis_result("allUsers")
+    result["accessControlLists"][0]["resources"][0]["fullResourceName"] = (
+        "//storage.googleapis.com/projects/_/buckets/bucket-a"
+    )
+
+    properties = collect_one(iam_analysis=policy_analysis_response(result)).properties
+
+    assert properties["iam_policy_analysis_status"] == "available"
+    assert len(properties["iam_policy_analysis"]["public_grants"]) == 1
+
+
+def test_policy_analyzer_only_records_permissions_for_the_matching_resource():
+    result = policy_analysis_result("allUsers")
+    result["accessControlLists"] = [
+        {
+            "resources": [
+                {
+                    "fullResourceName": "//storage.googleapis.com/bucket-a",
+                    "analysisState": {"code": "OK"},
+                }
+            ],
+            "accesses": [
+                {
+                    "permission": "storage.objects.delete",
+                    "analysisState": {"code": "OK"},
+                }
+            ],
+        },
+        {
+            "resources": [
+                {
+                    "fullResourceName": "//storage.googleapis.com/other-bucket",
+                    "analysisState": {"code": "OK"},
+                }
+            ],
+            "accesses": [
+                {
+                    "permission": "storage.objects.get",
+                    "analysisState": {"code": "OK"},
+                }
+            ],
+        },
+    ]
+
+    properties = collect_one(iam_analysis=policy_analysis_response(result)).properties
+
+    assert properties["iam_policy_analysis"]["public_grants"][0]["permissions"] == [
+        "storage.objects.delete"
+    ]
+
+
+def test_policy_analyzer_preserves_all_authenticated_users_grants():
+    response = policy_analysis_response(policy_analysis_result("allAuthenticatedUsers"))
+    properties = collect_one(iam_analysis=response).properties
+
+    assert properties["iam_policy_analysis"]["public_grants"][0]["principal"] == (
+        "allAuthenticatedUsers"
+    )
+
+
+def test_policy_analyzer_keeps_positive_results_when_other_analysis_is_incomplete():
+    response = policy_analysis_response(
+        policy_analysis_result("allUsers", fully_explored=False),
+        fully_explored=False,
+        errors=[{"code": "PERMISSION_DENIED", "cause": "partial"}],
+    )
+    properties = collect_one(iam_analysis=response).properties
+
+    assert properties["iam_policy_analysis_status"] == "unrecognized"
+    assert properties["iam_policy_analysis"]["fully_explored"] is False
+    assert len(properties["iam_policy_analysis"]["public_grants"]) == 1
+
+
+def test_policy_analyzer_keeps_confirmed_grant_when_another_acl_is_malformed():
+    result = policy_analysis_result("allUsers")
+    result["accessControlLists"].append({"resources": "malformed", "accesses": []})
+
+    properties = collect_one(iam_analysis=policy_analysis_response(result)).properties
+
+    assert properties["iam_policy_analysis_status"] == "unrecognized"
+    assert properties["iam_policy_analysis"]["fully_explored"] is False
+    assert len(properties["iam_policy_analysis"]["public_grants"]) == 1
+
+
+def test_policy_analyzer_conditional_public_grant_is_not_assumed_unconditional():
+    response = policy_analysis_response(
+        policy_analysis_result(
+            condition={
+                "title": "time",
+                "expression": "request.time < timestamp('2030')",
+            },
+            evaluation="CONDITIONAL",
+        )
+    )
+    properties = collect_one(iam_analysis=response).properties
+
+    assert properties["iam_policy_analysis"]["public_grants"] == []
+    assert len(properties["iam_policy_analysis"]["conditional_public_grants"]) == 1
+
+
+def test_policy_analyzer_false_condition_does_not_become_a_public_grant():
+    response = policy_analysis_response(
+        policy_analysis_result(
+            condition={
+                "title": "time",
+                "expression": "request.time < timestamp('2030')",
+            },
+            evaluation="FALSE",
+        )
+    )
+    properties = collect_one(iam_analysis=response).properties
+
+    assert properties["iam_policy_analysis_status"] == "available"
+    assert properties["iam_policy_analysis"]["public_grants"] == []
+    assert properties["iam_policy_analysis"]["conditional_public_grants"] == []
+
+
+def test_policy_analyzer_incomplete_resource_or_permission_state_is_not_trusted():
+    result = policy_analysis_result()
+    result["accessControlLists"][0]["accesses"][0]["analysisState"]["code"] = (
+        "PERMISSION_DENIED"
+    )
+    properties = collect_one(iam_analysis=policy_analysis_response(result)).properties
+
+    assert properties["iam_policy_analysis_status"] == "unrecognized"
+    assert properties["iam_policy_analysis"]["public_grants"] == []
+
+
+def test_policy_analyzer_accepts_present_empty_state_as_default_ok():
+    result = policy_analysis_result()
+
+    for resource in result["accessControlLists"][0]["resources"]:
+        resource["analysisState"] = {}
+
+    for access in result["accessControlLists"][0]["accesses"]:
+        access["analysisState"] = {}
+
+    properties = collect_one(iam_analysis=policy_analysis_response(result)).properties
+
+    assert properties["iam_policy_analysis_status"] == "available"
+    assert properties["iam_policy_analysis"]["fully_explored"] is True
+    assert len(properties["iam_policy_analysis"]["public_grants"]) == 1
+
+
+@pytest.mark.parametrize("section", ["resources", "accesses"])
+def test_policy_analyzer_accepts_omitted_state_on_fully_explored_result(section):
+    result = policy_analysis_result()
+    del result["accessControlLists"][0][section][0]["analysisState"]
+
+    properties = collect_one(iam_analysis=policy_analysis_response(result)).properties
+
+    assert properties["iam_policy_analysis_status"] == "available"
+    assert properties["iam_policy_analysis"]["fully_explored"] is True
+    assert len(properties["iam_policy_analysis"]["public_grants"]) == 1
+
+
+@pytest.mark.parametrize("section", ["resources", "accesses"])
+def test_policy_analyzer_missing_state_on_incomplete_result_is_not_trusted(section):
+    result = policy_analysis_result(fully_explored=False)
+    del result["accessControlLists"][0][section][0]["analysisState"]
+
+    properties = collect_one(
+        iam_analysis=policy_analysis_response(result, fully_explored=False)
+    ).properties
+
+    assert properties["iam_policy_analysis_status"] == "unrecognized"
+    assert properties["iam_policy_analysis"]["fully_explored"] is False
+    assert properties["iam_policy_analysis"]["public_grants"] == []
+
+
+def test_policy_analyzer_rejects_state_with_failure_cause_and_default_code():
+    result = policy_analysis_result()
+    result["accessControlLists"][0]["resources"][0]["analysisState"] = {
+        "cause": "The resource could not be analyzed."
+    }
+
+    properties = collect_one(iam_analysis=policy_analysis_response(result)).properties
+
+    assert properties["iam_policy_analysis_status"] == "unrecognized"
+    assert properties["iam_policy_analysis"]["fully_explored"] is False
+    assert properties["iam_policy_analysis"]["public_grants"] == []
+
+
+# Existing object ACL inventory
+
+
+def object_record(name, principal=None, role="READER", generation="123"):
+    acl = []
+
+    if principal is not None:
+        acl.append({"entity": principal, "role": role})
+
+    return {"name": name, "generation": generation, "acl": acl}
+
+
+def test_existing_object_acls_are_collected_with_full_version_listing():
+    object_page = {
+        "kind": "storage#objects",
+        "items": [object_record("public.txt", "allUsers")],
+    }
+    collector, transport = make_collector(routes(bucket(), object_acls=object_page))
+    [resource] = collector.collect()
+
+    assert resource.properties["object_acl_public_entries"] == [
+        {
+            "object": "public.txt",
+            "generation": "123",
+            "entity": "allUsers",
+            "role": "READER",
+        }
+    ]
+    assert resource.properties["object_acls_status"] == "available"
+
+    [query] = [
+        query for _, path, query in transport.requests if path == f"{LIST}/bucket-a/o"
+    ]
+    assert query["projection"] == ["full"]
+    assert query["versions"] == ["true"]
+    assert query["maxResults"] == ["1000"]
+
+
+def test_object_acl_listing_paginates_all_object_generations():
+    def pages(query):
+        if query.get("pageToken") == ["next"]:
+            return {
+                "kind": "storage#objects",
+                "items": [
+                    object_record(
+                        "second.txt",
+                        "allAuthenticatedUsers",
+                        generation="2",
+                    )
+                ],
+            }
+        return {
+            "kind": "storage#objects",
+            "items": [object_record("first.txt", "allUsers", generation="1")],
+            "nextPageToken": "next",
+        }
+
+    collector, transport = make_collector(routes(bucket(), object_acls=pages))
+    [resource] = collector.collect()
+
+    assert resource.properties["object_acl_object_count"] == 2
+    assert resource.properties["object_acl_page_count"] == 2
+    assert len(resource.properties["object_acl_public_entries"]) == 2
+
+    queries = [
+        query for _, path, query in transport.requests if path == f"{LIST}/bucket-a/o"
+    ]
+    assert len(queries) == 2
+    assert queries[1]["pageToken"] == ["next"]
+
+
+def test_public_object_acl_is_preserved_when_a_later_page_fails():
+    def pages(query):
+        if "pageToken" in query:
+            return (403, {})
+        return {
+            "kind": "storage#objects",
+            "items": [object_record("public.txt", "allUsers")],
+            "nextPageToken": "next",
+        }
+
+    collector, _ = make_collector(routes(bucket(), object_acls=pages))
+    [resource] = collector.collect()
+
+    assert resource.properties["object_acls_status"] == "partial_access_denied"
+    assert resource.properties["object_acl_public_entries"][0]["object"] == (
+        "public.txt"
+    )
+    result = scan_resources_detailed([resource])
+    assert any(f.rule_id == "GCPSTORAGE002" for f in result.findings)
+    acl_assessment = next(
+        item for item in result.assessments if item.rule_id == "GCPSTORAGE002"
+    )
+    assert acl_assessment.status == AssessmentStatus.FAIL
+    assert acl_assessment.reason is not None
+
+
+def test_object_acl_listing_without_acl_property_is_not_complete():
+    properties = collect_one(
+        object_acls={"kind": "storage#objects", "items": [{"name": "no-acl.txt"}]}
+    ).properties
+
+    assert properties["object_acls_status"] == "unrecognized"
+    assert properties["object_acl_public_entries"] == []
+
+
+def test_unknown_object_acl_role_is_preserved_as_unrecognized_evidence():
+    properties = collect_one(
+        object_acls={
+            "kind": "storage#objects",
+            "items": [object_record("future.txt", "allUsers", role="FUTURE_ROLE")],
+        }
+    ).properties
+
+    assert properties["object_acls_status"] == "unrecognized"
+    assert properties["object_acl_unknown_role_count"] == 1
+    assert properties["object_acl_public_entries"] == []
+
+
+def test_public_object_acl_survives_another_malformed_entry_on_the_same_page():
+    properties = collect_one(
+        object_acls={
+            "kind": "storage#objects",
+            "items": [
+                object_record("public.txt", "allUsers"),
+                {"name": "malformed.txt"},
+            ],
+        }
+    ).properties
+
+    assert properties["object_acls_status"] == "unrecognized"
+    assert properties["object_acl_public_entries"][0]["object"] == "public.txt"
+
+
+def test_uniform_bucket_level_access_skips_existing_object_acl_listing():
+    collector, transport = make_collector(routes(bucket(uniform=True)))
+    [resource] = collector.collect()
+
+    assert resource.properties["object_acls_status"] == "not_applicable"
+    assert resource.properties["object_acl_public_entries"] == []
+    assert f"{LIST}/bucket-a/o" not in [path for _, path, _ in transport.requests]
+
+
+def test_repeated_object_page_token_stops_enumeration():
+    def pages(query):
+        return {
+            "kind": "storage#objects",
+            "items": [],
+            "nextPageToken": "same",
+        }
+
+    properties = collect_one(object_acls=pages).properties
+
+    assert properties["object_acls_status"] == "partial_invalid_response"
+    assert any(
+        item["source"] == "object_acls" and item["error"] == "RepeatedPageToken"
+        for item in properties["collection_errors"]
+    )

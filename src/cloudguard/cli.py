@@ -60,7 +60,7 @@ def _collect_azure_resources(subscription_id: str):
         raise RuntimeError(f"Azure collection failed: {exc}") from exc
 
 
-def _collect_gcp_resources(project_id: str):
+def _collect_gcp_resources(project_id: str, organization_id: str | None = None):
     """Collect live GCP Cloud Storage resources for one project."""
 
     try:
@@ -77,7 +77,12 @@ def _collect_gcp_resources(project_id: str):
         ) from exc
 
     try:
-        collector = GCPCollector(project_id=project_id)
+        collector_args = {"project_id": project_id}
+
+        if organization_id is not None:
+            collector_args["organization_id"] = organization_id
+
+        collector = GCPCollector(**collector_args)
         return collector.collect()
 
     except (
@@ -254,6 +259,14 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     scan_parser.add_argument(
+        "--organization-id",
+        help=(
+            "Numeric GCP organization ID for inherited IAM analysis. "
+            "Without it, IAM analysis is project-scoped."
+        ),
+    )
+
+    scan_parser.add_argument(
         "--output",
         type=Path,
         help="Save the scan results as a JSON report.",
@@ -285,6 +298,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.provider != "gcp" and args.project_id is not None:
         scan_parser.error("--project-id can only be used with --provider gcp.")
 
+    if args.provider != "gcp" and args.organization_id is not None:
+        scan_parser.error("--organization-id can only be used with --provider gcp.")
+
     try:
         if args.provider == "aws":
             resources = _collect_aws_resources()
@@ -293,7 +309,13 @@ def main(argv: list[str] | None = None) -> int:
             resources = _collect_azure_resources(args.subscription_id)
 
         elif args.provider == "gcp":
-            resources = _collect_gcp_resources(args.project_id)
+            if args.organization_id is None:
+                resources = _collect_gcp_resources(args.project_id)
+            else:
+                resources = _collect_gcp_resources(
+                    args.project_id,
+                    organization_id=args.organization_id,
+                )
 
         else:
             resources = load_resources(args.file)
